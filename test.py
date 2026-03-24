@@ -1,60 +1,73 @@
 import os
-from dotenv import load_dotenv
-from langchain_openai import ChatOpenAI
-from langchain_core.tools import tool
+import json
+from huggingface_hub import hf_hub_download
 
-# 1. 加载配置
-load_dotenv()
+os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
 
-# 2. 定义两个极其简单的“空工具”用于测试并发
-@tool
-def tool_apple(n: int):
-    """当提到苹果时调用"""
-    return f"获取了 {n} 个苹果"
+def extract_safe_prompt(raw_data):
+    """🛡️ 终极防弹提取器：专门对付各种畸形的脏数据"""
+    if isinstance(raw_data, str):
+        return raw_data
+    if isinstance(raw_data, list):
+        if len(raw_data) == 0:
+            return "" # 遇到空列表，直接返回空字符串
+        
+        # 应对 ["我要搜论文"]
+        if isinstance(raw_data[0], str):
+            return raw_data[0]
+            
+        # 应对 [["user", "我要搜论文"]]
+        if isinstance(raw_data[0], list) and len(raw_data[0]) > 1:
+            return str(raw_data[0][1])
+            
+        # 应对 [{"role": "user", "content": "我要搜论文"}]
+        if isinstance(raw_data[0], dict) and "content" in raw_data[0]:
+            return str(raw_data[0]["content"])
+            
+    # 如果全都不按套路出牌，直接底层强转，保证程序不死
+    return str(raw_data)
 
-@tool
-def tool_banana(n: int):
-    """当提到香蕉时调用"""
-    return f"获取了 {n} 个香蕉"
+def fetch_bfcl_standard_set():
+    repo_id = "gorilla-llm/Berkeley-Function-Calling-Leaderboard"
+    filename = "BFCL_v3_simple.json"
+    target_dir = "./eval_dataset"
+    os.makedirs(target_dir, exist_ok=True)
 
-def verify_connection():
-    print("🚀 开始验证 Codex 中转站连接...")
-    
-    # 3. 初始化 LLM
-    # 请确保你的 .env 中有 OPENAI_API_KEY 和 OPENAI_API_BASE
-    llm = ChatOpenAI(
-        model="gpt-4o",  # 或者换成你卡片支持的其他模型名
-        temperature=0,
-        openai_api_key=os.getenv("OPENAI_API_KEY"),
-        base_url=os.getenv("OPENAI_API_BASE")
-    )
-
-    # 绑定工具，开启并发支持
-    tools = [tool_apple, tool_banana]
-    llm_with_tools = llm.bind_tools(tools, parallel_tool_calls=True)
-
-    # 4. 发起一个明确要求并发的测试请求
-    print("📡 正在发送并发工具调用请求：'给我 2 个苹果和 3 个香蕉'...")
+    print(f"📡 正在定位官方仓库文件: {repo_id}/{filename}...")
     try:
-        res = llm_with_tools.invoke("给我 2 个苹果和 3 个香蕉")
+        local_path = hf_hub_download(
+            repo_id=repo_id,
+            filename=filename,
+            repo_type="dataset"
+        )
         
-        # 5. 结果分析
-        tool_calls = res.tool_calls
-        print(f"\n✅ 响应成功！")
-        print(f"🤖 模型回复内容: {res.content}")
-        print(f"🛠️ 工具调用数量: {len(tool_calls)}")
+        gold_set = []
+        keywords = ["search", "find", "research", "paper", "article", "arxiv"]
         
-        for i, call in enumerate(tool_calls):
-            print(f"   - 调用 {i+1}: {call['name']}({call['args']})")
+        with open(local_path, "r", encoding="utf-8") as f:
+            for line in f:
+                item = json.loads(line)
+                raw_question = item.get("question", "")
+                
+                # 🚀 核心修复：通过防弹拦截器洗数据
+                clean_prompt = extract_safe_prompt(raw_question)
+                
+                if any(kw in clean_prompt.lower() for kw in keywords):
+                    gold_set.append({
+                        "id": f"BFCL-V3-{len(gold_set)+1}",
+                        "prompt": clean_prompt,
+                        "expected_function": "arxiv_research_tool", 
+                        "expected_schema": item.get("function", {})
+                    })
+                if len(gold_set) >= 15: break 
 
-        if len(tool_calls) > 1:
-            print("\n🌟 恭喜！你的中转站完美支持【并发工具调用】，LangGraph 将会飞速运行。")
-        else:
-            print("\n⚠️ 模型虽然响应了，但没有同时发起两个调用。可能是模型版本或中转站限制。")
-
+        output_file = f"{target_dir}/standard_research_eval.json"
+        with open(output_file, "w", encoding="utf-8") as f:
+            json.dump(gold_set, f, ensure_ascii=False, indent=2)
+            
+        print(f"✅ 成功！已在同级目录下生成标准化考卷: {output_file}")
     except Exception as e:
-        print(f"\n❌ 调用失败！错误详情: {e}")
-        print("💡 请检查：1. API Key 是否正确；2. Base URL 是否包含 /v1；3. 余额是否充足。")
+        print(f"❌ 获取失败。物理原因: {e}")
 
 if __name__ == "__main__":
-    verify_connection()
+    fetch_bfcl_standard_set()
