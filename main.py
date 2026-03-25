@@ -5,6 +5,9 @@ import uuid
 import time
 from agent import create_research_agent
 from langchain_core.messages import HumanMessage, AIMessage
+from dotenv import load_dotenv
+
+load_dotenv()
 
 app = FastAPI(title="DeepResearch API Server", version="1.0.0")
 
