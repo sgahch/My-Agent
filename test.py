@@ -5,7 +5,7 @@ from huggingface_hub import hf_hub_download
 os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
 
 def extract_safe_prompt(raw_data):
-    """🛡️ 终极防弹提取器：专门对付各种畸形的脏数据"""
+    """终极防弹提取器：专门对付各种畸形的脏数据"""
     if isinstance(raw_data, str):
         return raw_data
     if isinstance(raw_data, list):
@@ -33,7 +33,7 @@ def fetch_bfcl_standard_set():
     target_dir = "./eval_dataset"
     os.makedirs(target_dir, exist_ok=True)
 
-    print(f"📡 正在定位官方仓库文件: {repo_id}/{filename}...")
+    print(f"[fetch] 正在定位官方仓库文件: {repo_id}/{filename}...")
     try:
         local_path = hf_hub_download(
             repo_id=repo_id,
@@ -49,14 +49,16 @@ def fetch_bfcl_standard_set():
                 item = json.loads(line)
                 raw_question = item.get("question", "")
                 
-                # 🚀 核心修复：通过防弹拦截器洗数据
+                # 核心修复：通过防弹拦截器洗数据
                 clean_prompt = extract_safe_prompt(raw_question)
                 
                 if any(kw in clean_prompt.lower() for kw in keywords):
                     gold_set.append({
                         "id": f"BFCL-V3-{len(gold_set)+1}",
+                        "category": "bfcl_v3_sample",
                         "prompt": clean_prompt,
                         "expected_function": "arxiv_research_tool", 
+                        "expected_params": item.get("expected_params", {}),
                         "expected_schema": item.get("function", {})
                     })
                 if len(gold_set) >= 15: break 
@@ -65,9 +67,9 @@ def fetch_bfcl_standard_set():
         with open(output_file, "w", encoding="utf-8") as f:
             json.dump(gold_set, f, ensure_ascii=False, indent=2)
             
-        print(f"✅ 成功！已在同级目录下生成标准化考卷: {output_file}")
+        print(f"[fetch] 成功生成标准化考卷: {output_file}")
     except Exception as e:
-        print(f"❌ 获取失败。物理原因: {e}")
+        print(f"[fetch] 获取失败: {e}")
 
 if __name__ == "__main__":
     fetch_bfcl_standard_set()

@@ -1,7 +1,8 @@
-import arxiv, os, time, requests, concurrent.futures
+import arxiv, os, requests, concurrent.futures
 from langchain_core.tools import tool
 from langchain_core.documents import Document
 from database import get_vector_db, DATA_DIR
+from research_harness import MAX_COUNT
 
 def _download_and_parse(result):
     try:
@@ -13,12 +14,18 @@ def _download_and_parse(result):
             if res.status_code == 200:
                 with open(path, "wb") as f: f.write(res.content)
         return {"title": safe_title, "doc": Document(page_content=result.summary, metadata={"source": safe_title})}
-    except: return None
+    except Exception:
+        return None
 
 @tool
 def arxiv_research_tool(topic: str, count: int = 3) -> str:
     """并发下载文献。"""
-    search = arxiv.Search(query=topic, max_results=count, sort_by=arxiv.SortCriterion.SubmittedDate)
+    topic = (topic or "").strip()
+    if not topic:
+        return "❌ 缺少检索主题，未执行 arXiv 搜索。"
+
+    bounded_count = max(1, min(int(count), MAX_COUNT))
+    search = arxiv.Search(query=topic, max_results=bounded_count, sort_by=arxiv.SortCriterion.SubmittedDate)
     results = list(arxiv.Client().results(search))
     downloaded = []
     abstract_docs = []
@@ -34,7 +41,9 @@ def arxiv_research_tool(topic: str, count: int = 3) -> str:
     if abstract_docs:
         db, _ = get_vector_db() # 💡 这里现在是安全的 2 个值解包
         db.add_documents(abstract_docs)
-    return f"已并发处理: {', '.join(downloaded)}"
+    if not downloaded:
+        return f"⚠️ 没有找到与 `{topic}` 相关的论文。"
+    return f"已并发处理 {len(downloaded)} 篇: {', '.join(downloaded)}"
 
 @tool
 def query_research_db(question: str) -> str:

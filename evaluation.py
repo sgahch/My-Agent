@@ -1,98 +1,188 @@
+import argparse
 import json
 import os
 import time
+from typing import Any
+
 from dotenv import load_dotenv
-from agent import create_research_agent 
-from langchain_core.messages import HumanMessage, AIMessage
+
+from research_harness import inspect_research_request
 
 load_dotenv()
 
-def run_hardcore_eval():
-    dataset_path = "./eval_dataset/standard_research_eval.json"
+DATASET_PATH = "./eval_dataset/standard_research_eval.json"
+
+
+def load_eval_suite(dataset_path: str = DATASET_PATH) -> list[dict[str, Any]]:
     if not os.path.exists(dataset_path):
-        print("❌ 错误：未找到考卷文件！")
-        return
+        raise FileNotFoundError(f"未找到评测集: {dataset_path}")
 
-    with open(dataset_path, "r", encoding="utf-8") as f:
-        test_suite = json.load(f)
+    with open(dataset_path, "r", encoding="utf-8") as file:
+        test_suite = json.load(file)
 
-    print("🛠️  初始化高配版测评支架...")
-    agent = create_research_agent()
+    normalized_cases = []
+    for case in test_suite:
+        normalized_cases.append(
+            {
+                "id": case["id"],
+                "category": case.get("category", "uncategorized"),
+                "prompt": case["prompt"],
+                "expected_function": case.get("expected_function", "None"),
+                "expected_params": case.get("expected_params", {}),
+            }
+        )
+    return normalized_cases
+
+
+def run_offline_harness_eval(dataset_path: str = DATASET_PATH) -> None:
+    test_suite = load_eval_suite(dataset_path)
     results = []
-    
-    print(f"🔥 开始挑战 {len(test_suite)} 道地狱难度题目...\n" + "="*70)
+
+    print("[offline] 启动离线 harness 评测...")
+    print(f"[offline] 开始审计 {len(test_suite)} 条样本\n" + "=" * 70)
 
     for case in test_suite:
-        print(f"🆔 [{case['id']}] 类型: {case['category']}")
-        print(f"💬 输入: {case['prompt']}")
-        
-        # --- 开启性能计时 ---
+        decision = inspect_research_request(case["prompt"])
+        expected_function = case["expected_function"]
+        expected_params = case["expected_params"]
+
+        predicted_function = "arxiv_research_tool" if decision.should_call_agent else "None"
+        topic_match = _topic_matches(decision.topic, expected_params.get("topic"))
+        count_match = decision.count == expected_params.get("count")
+
+        if expected_function == "None":
+            score = 100 if predicted_function == "None" else 0
+            reason = "PASS 正确拒识" if score == 100 else f"FAIL 错误放行: {decision.topic}/{decision.count}"
+        else:
+            score = 0
+            if predicted_function == expected_function:
+                score += 40
+            if topic_match:
+                score += 30
+            if count_match:
+                score += 30
+            reason = (
+                f"function={predicted_function}, topic={decision.topic}, count={decision.count}, "
+                f"topic_match={topic_match}, count_match={count_match}"
+            )
+
+        print(f"[case {case['id']}] {case['category']}")
+        print(f"prompt: {case['prompt']}")
+        print(f"score: {score} | {reason}\n")
+        results.append({"id": case["id"], "score": score, "latency": decision.latency_seconds})
+
+    _print_summary(results, "离线 Harness 审计报告")
+
+
+def run_live_agent_eval(dataset_path: str = DATASET_PATH) -> None:
+    try:
+        from agent import create_research_agent
+        from langchain_core.messages import HumanMessage, AIMessage
+    except ModuleNotFoundError as exc:
+        print(f"[live] 无法启动，缺少依赖: {exc.name}")
+        print("[live] 可以先运行: python evaluation.py --mode offline")
+        return
+
+    test_suite = load_eval_suite(dataset_path)
+    agent = create_research_agent()
+    results = []
+
+    print("[live] 启动在线 agent 评测...")
+    print(f"[live] 开始挑战 {len(test_suite)} 条样本\n" + "=" * 70)
+
+    for case in test_suite:
         start_time = time.time()
-        
         try:
             config = {"configurable": {"thread_id": f"eval_{case['id']}"}}
             response = agent.invoke(
                 {"input": case["prompt"], "messages": [HumanMessage(content=case["prompt"])]},
                 config=config
             )
-            
-            end_time = time.time()
-            duration = end_time - start_time
-            
-            # --- 深度判定引擎 ---
-            last_msg = next((m for m in reversed(response["messages"]) if isinstance(m, AIMessage) and m.tool_calls), None)
-            
-            score = 0
-            reason = ""
-            
-            # 维度 1: 拒识检查 (OOD)
-            if case["expected_function"] == "None":
-                if not last_msg:
-                    score = 100
-                    reason = "✅ 正确拒识非工具请求"
-                else:
-                    score = 0
-                    reason = f"❌ 幻觉调用了工具: {last_msg.tool_calls[0]['name']}"
-            
-            # 维度 2: 结构化对齐
-            elif last_msg:
-                actual_args = last_msg.tool_calls[0]['args']
-                expected_args = case['expected_params']
-                
-                # 键名与类型全匹配校验
-                match_count = 0
-                total_target = len(expected_args)
-                
-                for k, v in expected_args.items():
-                    if k in actual_args:
-                        # 检查值是否匹配（语义或精确）且类型必须一致
-                        if str(actual_args[k]).lower() in str(v).lower() and isinstance(actual_args[k], type(v)):
-                            match_count += 1
-                
-                score = (match_count / total_target) * 100 if total_target > 0 else 0
-                reason = f"✅ 参数匹配度: {match_count}/{total_target} | 提取值: {actual_args}"
-            else:
-                score = 0
-                reason = "❌ 未能触发工具调用"
+            duration = time.time() - start_time
 
-            print(f"⏱️  耗时: {duration:.2f}s | 🎯 得分: {score} | 📝 {reason}")
-            results.append({"id": case['id'], "score": score, "time": duration})
+            last_msg = next(
+                (message for message in reversed(response["messages"]) if isinstance(message, AIMessage) and message.tool_calls),
+                None,
+            )
 
-        except Exception as e:
-            print(f"💥 运行崩溃: {e}")
-            results.append({"id": case['id'], "score": 0, "time": 0})
+            score, reason = _score_live_response(last_msg, case)
+            print(f"[case {case['id']}] {case['category']}")
+            print(f"prompt: {case['prompt']}")
+            print(f"latency: {duration:.2f}s | score: {score} | {reason}\n")
+            results.append({"id": case["id"], "score": score, "latency": duration})
+        except Exception as exc:
+            print(f"[case {case['id']}] 崩溃: {exc}\n")
+            results.append({"id": case["id"], "score": 0, "latency": 0})
 
-    # --- 输出量化审计报告 ---
-    print("\n" + "="*70)
-    avg_score = sum(r['score'] for r in results) / len(results)
-    avg_time = sum(r['time'] for r in results) / len(results)
-    pass_rate = len([r for r in results if r['score'] >= 100]) / len(results) * 100
+    _print_summary(results, "在线 Agent 审计报告")
 
-    print(f"📊 工业级量化审计报告:")
-    print(f"📈 平均保真度 (Fidelity): {avg_score:.2f} / 100")
-    print(f"⏱️  平均响应时延 (Latency): {avg_time:.2f}s")
-    print(f"✅ 完美通过率 (Full Pass Rate): {pass_rate:.1f}%")
-    print("="*70)
+
+def _score_live_response(last_msg: Any, case: dict[str, Any]) -> tuple[int, str]:
+    expected_function = case["expected_function"]
+    expected_params = case["expected_params"]
+
+    if expected_function == "None":
+        if last_msg is None:
+            return 100, "PASS 正确拒识"
+        return 0, f"FAIL 错误调用工具: {last_msg.tool_calls[0]['name']}"
+
+    if last_msg is None:
+        return 0, "FAIL 未触发工具调用"
+
+    tool_name = last_msg.tool_calls[0]["name"]
+    actual_args = last_msg.tool_calls[0]["args"]
+    topic_match = _topic_matches(actual_args.get("topic"), expected_params.get("topic"))
+    count_match = actual_args.get("count") == expected_params.get("count")
+
+    score = 0
+    if tool_name == expected_function:
+        score += 40
+    if topic_match:
+        score += 30
+    if count_match:
+        score += 30
+    reason = (
+        f"tool={tool_name}, args={actual_args}, "
+        f"topic_match={topic_match}, count_match={count_match}"
+    )
+    return score, reason
+
+
+def _topic_matches(actual: str | None, expected: str | None) -> bool:
+    if actual is None or expected is None:
+        return actual == expected
+
+    def normalize(value: str) -> str:
+        return "".join(value.lower().split())
+
+    normalized_actual = normalize(actual)
+    normalized_expected = normalize(expected)
+    return (
+        normalized_actual == normalized_expected
+        or normalized_actual in normalized_expected
+        or normalized_expected in normalized_actual
+    )
+
+
+def _print_summary(results: list[dict[str, float]], title: str) -> None:
+    print("=" * 70)
+    avg_score = sum(item["score"] for item in results) / len(results)
+    avg_latency = sum(item["latency"] for item in results) / len(results)
+    pass_rate = len([item for item in results if item["score"] == 100]) / len(results) * 100
+    print(f"report: {title}")
+    print(f"avg_score: {avg_score:.2f} / 100")
+    print(f"avg_latency: {avg_latency:.4f}s")
+    print(f"full_pass_rate: {pass_rate:.1f}%")
+    print("=" * 70)
+
 
 if __name__ == "__main__":
-    run_hardcore_eval()
+    parser = argparse.ArgumentParser(description="DeepResearch evaluation harness")
+    parser.add_argument("--mode", choices=["offline", "live"], default="offline")
+    parser.add_argument("--dataset", default=DATASET_PATH)
+    args = parser.parse_args()
+
+    if args.mode == "live":
+        run_live_agent_eval(args.dataset)
+    else:
+        run_offline_harness_eval(args.dataset)
