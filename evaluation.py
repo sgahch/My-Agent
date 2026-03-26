@@ -33,8 +33,8 @@ def load_eval_suite(dataset_path: str = DATASET_PATH) -> list[dict[str, Any]]:
 def install_stub_tools() -> None:
     import tools
 
-    def fake_arxiv_research_tool(topic: str, count: int = 3) -> str:
-        return f"[stub] arxiv topic={topic} count={count}"
+    def fake_arxiv_research_tool(**kwargs) -> str:
+        return f"[stub] arxiv {kwargs}"
 
     def fake_query_research_db(question: str) -> str:
         return f"[stub] local_db question={question}"
