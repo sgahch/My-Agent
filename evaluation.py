@@ -75,6 +75,7 @@ def run_live_eval(dataset_path: str = DATASET_PATH, stub_tools: bool = True) -> 
             response = agent.invoke(
                 {
                     "input": case["prompt"],
+                    "thread_id": f"branch_eval_{case['id']}",
                     "messages": [HumanMessage(content=case["prompt"])],
                     "metrics": {},
                 },

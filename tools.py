@@ -1,20 +1,26 @@
 import concurrent.futures
 import json
 import math
-import os
 from copy import deepcopy
 from typing import Any
 
 import arxiv
 import requests
-from langchain_core.documents import Document
 from langchain_core.tools import tool
 from langchain_openai import ChatOpenAI
 
-from database import DATA_DIR, get_vector_db
+from database import get_vector_db
+from rag_pipeline import (
+    append_sparse_records,
+    build_fulltext_documents,
+    download_pdf,
+    format_retrieved_chunk,
+    hybrid_retrieve,
+    load_sparse_records,
+    paper_already_indexed,
+)
 from research_harness import CURRENT_YEAR, DEFAULT_MIN_RELEVANCE, MAX_COUNT
 
-DOWNLOAD_TIMEOUT_SECONDS = 15
 SEMANTIC_SCHOLAR_TIMEOUT_SECONDS = 8
 MAX_REWRITE_LIMIT = 2
 MIN_CANDIDATE_POOL = 12
@@ -23,36 +29,6 @@ MAX_CANDIDATE_POOL = 30
 
 def _candidate_pool_size(count: int) -> int:
     return min(MAX_CANDIDATE_POOL, max(MIN_CANDIDATE_POOL, count * 5))
-
-
-def _safe_filename(title: str) -> str:
-    return "".join(char for char in title if char.isalnum() or char in " -_").strip() or "paper"
-
-
-def _download_and_parse(candidate: dict[str, Any]) -> dict[str, Any] | None:
-    result = candidate["result"]
-    safe_title = _safe_filename(candidate["title"])
-    path = os.path.join(DATA_DIR, f"{safe_title}.pdf")
-    try:
-        if not os.path.exists(path):
-            response = requests.get(result.pdf_url, timeout=DOWNLOAD_TIMEOUT_SECONDS)
-            if response.status_code == 200:
-                with open(path, "wb") as handle:
-                    handle.write(response.content)
-
-        metadata = {
-            "source": safe_title,
-            "arxiv_id": candidate["arxiv_id"],
-            "year": candidate["year"] or "",
-            "authors": ", ".join(candidate["authors"]),
-            "categories": ", ".join(candidate["categories"]),
-            "score": round(candidate["overall_score"], 4),
-            "semantic_score": round(candidate["semantic_score"], 4),
-            "citation_count": candidate["citation_count"] if candidate["citation_count"] is not None else "",
-        }
-        return {"title": safe_title, "doc": Document(page_content=result.summary, metadata=metadata)}
-    except Exception:
-        return None
 
 
 def _looks_like_category(value: str | None) -> bool:
@@ -421,7 +397,7 @@ def arxiv_research_tool(
     rewrite_limit: int = 1,
     min_relevance_score: float = DEFAULT_MIN_RELEVANCE,
 ) -> str:
-    """Search arXiv with structured filters, rerank by relevance and recency, and retry with query rewriting if needed."""
+    """Search arXiv with structured filters, rerank candidates, and ingest full-text semantic chunks."""
 
     bounded_count = max(1, min(int(count), MAX_COUNT))
     bounded_rewrite_limit = max(0, min(int(rewrite_limit), MAX_REWRITE_LIMIT))
@@ -476,19 +452,64 @@ def arxiv_research_tool(
     if not selected:
         return "No papers were found after structured retrieval and reranking.\n" + "\n".join(attempt_logs)
 
-    downloaded_titles: list[str] = []
-    abstract_docs: list[Document] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(selected))) as executor:
-        futures = [executor.submit(_download_and_parse, candidate) for candidate in selected]
-        for future in concurrent.futures.as_completed(futures):
-            payload = future.result()
-            if payload:
-                downloaded_titles.append(payload["title"])
-                abstract_docs.append(payload["doc"])
+    db, _ = get_vector_db()
+    already_indexed: list[str] = []
+    to_download: list[dict[str, Any]] = []
+    for candidate in selected:
+        if paper_already_indexed(candidate["arxiv_id"]):
+            already_indexed.append(candidate["title"])
+        else:
+            to_download.append(candidate)
 
-    if abstract_docs:
-        db, _ = get_vector_db()
-        db.add_documents(abstract_docs)
+    downloaded_payloads: list[dict[str, Any]] = []
+    if to_download:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(to_download))) as executor:
+            futures = [executor.submit(download_pdf, candidate) for candidate in to_download]
+            for future in concurrent.futures.as_completed(futures):
+                payload = future.result()
+                if payload:
+                    downloaded_payloads.append(payload)
+
+    existing_chunk_ids = {record["chunk_id"] for record in load_sparse_records()}
+    indexed_titles: list[str] = []
+    failed_ingestion: list[str] = []
+    total_chunks = 0
+
+    for payload in downloaded_payloads:
+        documents, records = build_fulltext_documents(
+            payload["candidate"],
+            payload["path"],
+            payload["safe_title"],
+        )
+        if not documents:
+            failed_ingestion.append(payload["candidate"]["title"])
+            continue
+
+        docs_to_add = []
+        ids_to_add: list[str] = []
+        records_to_add: list[dict[str, Any]] = []
+        for document, record in zip(documents, records):
+            chunk_id = record["chunk_id"]
+            if chunk_id in existing_chunk_ids:
+                continue
+            docs_to_add.append(document)
+            ids_to_add.append(chunk_id)
+            records_to_add.append(record)
+            existing_chunk_ids.add(chunk_id)
+
+        if not docs_to_add:
+            already_indexed.append(payload["candidate"]["title"])
+            continue
+
+        try:
+            db.add_documents(docs_to_add, ids=ids_to_add)
+            append_sparse_records(records_to_add)
+        except Exception:
+            failed_ingestion.append(payload["candidate"]["title"])
+            continue
+
+        indexed_titles.append(payload["candidate"]["title"])
+        total_chunks += len(docs_to_add)
 
     lines = [
         "Structured retrieval summary:",
@@ -497,21 +518,28 @@ def arxiv_research_tool(
         "ranked_results:",
         *[_format_candidate(candidate, index) for index, candidate in enumerate(selected, start=1)],
     ]
-    if downloaded_titles:
-        lines.append(f"downloaded={', '.join(downloaded_titles)}")
+    if indexed_titles:
+        lines.append(f"indexed_fulltext_papers={', '.join(indexed_titles)}")
+        lines.append(f"indexed_fulltext_chunks={total_chunks}")
+    if already_indexed:
+        lines.append(f"already_indexed={', '.join(already_indexed)}")
+    if failed_ingestion:
+        lines.append(f"failed_fulltext_ingestion={', '.join(failed_ingestion)}")
     return "\n".join(lines)
 
 
 @tool
 def query_research_db(question: str) -> str:
-    """Query the local vector database."""
-    db, _ = get_vector_db()
-    docs = db.similarity_search(question, k=4)
+    """Query the local research database with hybrid retrieval and reranking."""
+    if not str(question or "").strip():
+        return "Please provide a research question for local retrieval."
+    if not load_sparse_records():
+        return "No indexed full-text chunks were found in the local research database."
+
+    docs = hybrid_retrieve(question)
     if not docs:
         return "No relevant local documents were found."
-    return "\n\n".join(
-        [f"[{doc.metadata.get('source', 'unknown')}] {doc.page_content}" for doc in docs]
-    )
+    return "\n\n".join(["Hybrid retrieval summary:"] + [format_retrieved_chunk(doc, index) for index, doc in enumerate(docs, start=1)])
 
 
 @tool
