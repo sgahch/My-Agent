@@ -1,123 +1,134 @@
-import streamlit as st
+import os
+
 import requests
-import time
-import pandas as pd
+import streamlit as st
 from dotenv import load_dotenv
-from langchain_core.messages import HumanMessage, AIMessage
 
 load_dotenv()
 
-# 1. 页面级配置
+API_URL = os.getenv("DEEPRESEARCH_API_URL", "http://localhost:8000/v1/chat")
+HEALTH_URL = os.getenv("DEEPRESEARCH_HEALTH_URL", API_URL.removesuffix("/v1/chat") + "/")
+
 st.set_page_config(page_title="DeepResearch Pro | API Client", page_icon="🔬", layout="wide")
 
-# API 地址（确保你的 main.py 正在运行）
-API_URL = "http://localhost:8000/v1/chat"
-
-# 2. 注入商业化 CSS
-st.markdown("""
+st.markdown(
+    """
     <style>
         #MainMenu, footer, header {visibility: hidden;}
         .block-container {padding-top: 2rem;}
         .stChatMessage {border-radius: 12px; margin-bottom: 1rem;}
         div[data-testid="metric-container"] {
-            background-color: #f8f9fa; border: 1px solid #e9ecef;
-            padding: 1rem; border-radius: 12px; text-align: center;
+            background-color: #f8f9fa;
+            border: 1px solid #e9ecef;
+            padding: 1rem;
+            border-radius: 12px;
+            text-align: center;
         }
         .welcome-container {
-            display: flex; flex-direction: column; align-items: center;
-            justify-content: center; text-align: center; margin-top: 10vh;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            text-align: center;
+            margin-top: 10vh;
         }
         .welcome-container h1 {
-            font-size: 3.5rem; background: linear-gradient(90deg, #2c3e50, #4ca1af);
-            -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+            font-size: 3.5rem;
+            background: linear-gradient(90deg, #2c3e50, #4ca1af);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
         }
     </style>
-""", unsafe_allow_html=True)
+    """,
+    unsafe_allow_html=True,
+)
 
-# 3. 侧边栏：中控台
+if "messages" not in st.session_state:
+    st.session_state.messages = []
+if "workspace_id" not in st.session_state:
+    st.session_state.workspace_id = "workspace_01"
+
+
+def render_metrics(metrics: dict) -> None:
+    if not metrics:
+        return
+
+    st.divider()
+    columns = st.columns(len(metrics))
+    for column, (name, value) in zip(columns, metrics.items()):
+        label = name.split("_", 1)[-1].replace("_", " ")
+        column.metric(label, f"{value}s")
+
+
 with st.sidebar:
     st.markdown("### DeepResearch Pro")
-    st.caption("API-Driven Edition v3.0")
+    st.caption("API-driven client")
     st.divider()
-    
-    # 工作区管理：这里的 ID 会传给 FastAPI 查数据库
-    workspace_id = st.text_input("工作区 (Thread ID)", value="workspace_01")
-    if st.button("切换/刷新工作区", use_container_width=True):
-        st.session_state.messages = [] # 清空本地缓存展示，从后端重新拉取逻辑建议后续加
+
+    workspace_id = st.text_input("工作区 (Thread ID)", key="workspace_id")
+    if st.button("清空当前会话展示", use_container_width=True):
+        st.session_state.messages = []
         st.rerun()
 
     st.divider()
     st.markdown("#### 服务监控")
     try:
-        # 心跳检测
-        response = requests.get("http://localhost:8000/", timeout=1)
+        response = requests.get(HEALTH_URL, timeout=1)
         if response.status_code == 200:
-            st.success("API Server: Online 🟢")
+            st.success("API Server: Online")
         else:
-            st.error("API Server: Error 🔴")
-    except:
-        st.error("API Server: Offline ⚪")
-
-# 4. 初始化本地对话缓存
-if "messages" not in st.session_state:
-    st.session_state.messages = []
-
-# --- 5. 主界面渲染 ---
+            st.error(f"API Server: {response.status_code}")
+    except requests.RequestException:
+        st.error("API Server: Offline")
 
 if not st.session_state.messages:
-    # 欢迎页
-    st.markdown(f"""
+    st.markdown(
+        """
         <div class="welcome-container">
             <h1>Hello!</h1>
             <p style="font-size:1.5rem; color:gray;">What can I do for you?</p>
             <p style="font-size:14px; color:#8693ab; margin-top:10px;">
-                您正连接至远程计算节点。当前的科研任务将由分布式后端处理。
+                当前前端只负责交互和展示，真正的 research pipeline 在 FastAPI 后端执行。
             </p>
         </div>
-    """, unsafe_allow_html=True)
+        """,
+        unsafe_allow_html=True,
+    )
 else:
     st.markdown("## 深度科研分析报告")
     st.caption(f"当前节点: {API_URL} | 会话: {workspace_id}")
-    for msg in st.session_state.messages:
-        with st.chat_message(msg["role"]):
-            st.markdown(msg["content"])
+    for message in st.session_state.messages:
+        with st.chat_message(message["role"]):
+            st.markdown(message["content"])
 
-# --- 6. 交互逻辑 ---
 if user_input := st.chat_input("输入课题需求..."):
-    # 立即展示用户输入
     st.session_state.messages.append({"role": "user", "content": user_input})
     with st.chat_message("user"):
         st.markdown(user_input)
-    
+
     with st.chat_message("assistant"):
         with st.status("正在请求远程引擎...", expanded=True) as status:
             try:
-                # 💡 核心：调用 FastAPI 接口
-                payload = {"query": user_input, "thread_id": workspace_id}
-                response = requests.post(API_URL, json=payload, timeout=180) # 设置长超时
-                
-                if response.status_code == 200:
-                    res_data = response.json()
-                    answer = res_data["answer"]
-                    metrics = res_data["metrics"]
-                    
-                    status.update(label="计算完成", state="complete")
-                    
-                    # 渲染报告
-                    st.markdown(answer)
-                    
-                    # 渲染指标看板
-                    if metrics:
-                        st.divider()
-                        cols = st.columns(len(metrics))
-                        for col, (k, v) in zip(cols, metrics.items()):
-                            col.metric(k.split('_')[-1], f"{v}s")
-                    
-                    # 存入缓存
-                    st.session_state.messages.append({"role": "assistant", "content": answer})
-                else:
+                response = requests.post(
+                    API_URL,
+                    json={"query": user_input, "thread_id": workspace_id},
+                    timeout=180,
+                )
+
+                if response.status_code != 200:
                     status.update(label="计算出错", state="error")
                     st.error(f"后端返回错误: {response.text}")
-            except Exception as e:
+                else:
+                    payload = response.json()
+                    answer = payload.get("answer", "后端没有返回答案。")
+                    metrics = payload.get("metrics", {})
+                    result_status = payload.get("status", "success")
+
+                    status_label = "需要补充信息" if result_status == "clarify" else "计算完成"
+                    status.update(label=status_label, state="complete")
+                    st.markdown(answer)
+                    render_metrics(metrics)
+                    st.session_state.messages.append({"role": "assistant", "content": answer})
+            except requests.RequestException as exc:
                 status.update(label="连接中断", state="error")
-                st.error(f"无法连接到 API 服务: {e}")
+                st.error(f"无法连接到 API 服务: {exc}")
