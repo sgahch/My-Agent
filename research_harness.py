@@ -54,6 +54,13 @@ CATEGORY_ALIASES = {
     "information retrieval": "cs.IR",
     "security": "cs.CR",
     "cryptography": "cs.CR",
+    "drone": "cs.RO",
+    "drones": "cs.RO",
+    "uav": "cs.RO",
+    "autonomous driving": "cs.RO",
+    "self-driving": "cs.RO",
+    "无人机": "cs.RO",
+    "自动驾驶": "cs.RO",
 }
 
 ARXIV_CATEGORY_PATTERN = re.compile(
@@ -314,6 +321,39 @@ def _safe_int(value: object) -> int | None:
         return None
 
 
+def _parse_chinese_count(token: str) -> int | None:
+    mapping = {
+        "一": 1,
+        "二": 2,
+        "两": 2,
+        "三": 3,
+        "四": 4,
+        "五": 5,
+        "六": 6,
+        "七": 7,
+        "八": 8,
+        "九": 9,
+    }
+    cleaned = str(token or "").strip()
+    if not cleaned:
+        return None
+    if cleaned == "十":
+        return 10
+    if cleaned in mapping:
+        return mapping[cleaned]
+    if cleaned.startswith("十") and len(cleaned) == 2 and cleaned[1] in mapping:
+        return 10 + mapping[cleaned[1]]
+    if cleaned.endswith("十") and len(cleaned) == 2 and cleaned[0] in mapping:
+        return mapping[cleaned[0]] * 10
+    if "十" in cleaned:
+        left, _, right = cleaned.partition("十")
+        left_value = mapping.get(left, 1 if left == "" else None)
+        right_value = mapping.get(right, 0 if right == "" else None)
+        if left_value is not None and right_value is not None:
+            return left_value * 10 + right_value
+    return None
+
+
 def _normalize_text(value: str | None, max_length: int, risk_flags: list[str], field_name: str) -> str | None:
     if not value:
         return None
@@ -394,7 +434,14 @@ def _is_local_db_query(text: str) -> bool:
 
 def _looks_like_search_request(text: str) -> bool:
     lowered = text.lower()
-    return _has_any_hint(text, SEARCH_HINTS) or "论文" in text or "papers" in lowered or "arxiv" in lowered
+    return (
+        _has_any_hint(text, SEARCH_HINTS)
+        or "论文" in text
+        or "文献" in text
+        or "papers" in lowered
+        or "arxiv" in lowered
+        or bool(re.search(r"(?:找|搜|搜索|查|查找|检索).{0,12}(?:论文|文献|文章|资料|领域|方向|篇)?", text))
+    )
 
 
 def _mentions_recentness(text: str) -> bool:
@@ -410,7 +457,14 @@ def _extract_requested_count(text: str) -> int | None:
         matches = re.findall(pattern, text, re.IGNORECASE)
         if matches:
             return int(matches[-1])
+    chinese_match = re.search(r"([一二两三四五六七八九十]+)\s*篇", text)
+    if chinese_match:
+        parsed = _parse_chinese_count(chinese_match.group(1))
+        if parsed is not None:
+            return parsed
     if re.search(r"\bseveral\b|几篇", text, re.IGNORECASE):
+        return DEFAULT_COUNT
+    if re.search(r"若干篇|一些论文|一些文献", text):
         return DEFAULT_COUNT
     return None
 
@@ -446,7 +500,7 @@ def _extract_category(text: str) -> str | None:
 
     lowered = text.lower()
     for phrase, code in CATEGORY_ALIASES.items():
-        if phrase in lowered:
+        if phrase in lowered or phrase in text:
             return code
     return None
 
@@ -489,6 +543,20 @@ def _extract_topic(text: str) -> str | None:
     if structured:
         return structured.group(1).strip()
 
+    chinese_domain = re.search(
+        r"(?:在)?(?:找|搜|搜索|查|查找|检索|想找|帮我找|给我找)?\s*(?:[一二两三四五六七八九十\d]+\s*篇?)?\s*([A-Za-z0-9\u4e00-\u9fff\-/ ]{1,60}?)(?:领域|方向)",
+        text,
+    )
+    if chinese_domain:
+        return _strip_topic_tail(chinese_domain.group(1))
+
+    chinese_search = re.search(
+        r"(?:在)?(?:找|搜|搜索|查|查找|检索|想找|帮我找|给我找)\s*(?:[一二两三四五六七八九十\d]+\s*篇?)?\s*([A-Za-z0-9\u4e00-\u9fff\-/ ]{1,80}?)(?:的)?(?:论文|文献|文章|工作|研究)?(?:并|并且|然后|，|。|$)",
+        text,
+    )
+    if chinese_search:
+        return _strip_topic_tail(chinese_search.group(1))
+
     english = re.search(r"(?:papers?|articles?|results?)\s+on\s+(.+?)(?:[.?!]|$)", text, re.IGNORECASE)
     if english:
         return _strip_topic_tail(english.group(1))
@@ -520,6 +588,13 @@ def _strip_topic_tail(value: str) -> str:
     cleaned = re.sub(r"\bin\s+(19\d{2}|20\d{2})$", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"\b(19\d{2}|20\d{2})$", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"\bcategory\s*[:：]?\s*[A-Za-z.\-]+$", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"^(?:在)?(?:找|搜|搜索|查|查找|检索|想找|帮我找|给我找)\s*", "", cleaned)
+    cleaned = re.sub(r"^(?:[一二两三四五六七八九十\d]+\s*篇?)\s*", "", cleaned)
+    cleaned = re.sub(r"^(?:几篇|若干篇|一些)\s*", "", cleaned)
+    cleaned = re.sub(r"(?:并|并且|并进行|然后).*$", "", cleaned)
+    cleaned = re.sub(r"(?:优劣势对比|优缺点对比|对比分析|对比|比较).*$", "", cleaned)
+    cleaned = re.sub(r"(?:论文|文献|文章|工作|研究)$", "", cleaned)
+    cleaned = re.sub(r"(?:领域|方向)$", "", cleaned)
     cleaned = cleaned.strip(" ,.;:，。！？")
     return cleaned
 

@@ -1,6 +1,7 @@
 import concurrent.futures
 import json
 import math
+import os
 from copy import deepcopy
 from typing import Any
 
@@ -27,6 +28,19 @@ MIN_CANDIDATE_POOL = 12
 MAX_CANDIDATE_POOL = 30
 
 
+def _contains_non_ascii(value: str | None) -> bool:
+    return any(ord(char) > 127 for char in str(value or ""))
+
+
+def _looks_like_broken_placeholder(value: str | None) -> bool:
+    cleaned = str(value or "").strip()
+    if not cleaned:
+        return False
+    if "?" not in cleaned:
+        return False
+    return not any(char.isalnum() for char in cleaned.replace("?", ""))
+
+
 def _candidate_pool_size(count: int) -> int:
     return min(MAX_CANDIDATE_POOL, max(MIN_CANDIDATE_POOL, count * 5))
 
@@ -41,25 +55,61 @@ def _sanitize_query_term(value: str) -> str:
     return " ".join(str(value).replace('"', " ").replace("\n", " ").split())
 
 
+def _translate_search_term(value: str | None) -> str:
+    cleaned = _sanitize_query_term(value or "")
+    if not cleaned:
+        return ""
+    if not _contains_non_ascii(cleaned):
+        return cleaned
+
+    rewriter = _make_rewriter()
+    if rewriter is None:
+        return ""
+
+    prompt = (
+        "Translate the following research search phrase into concise English keywords for arXiv search.\n"
+        "Return JSON only with key: query.\n"
+        "Keep it short, factual, and searchable.\n"
+        "Do not explain.\n\n"
+        f"phrase: {cleaned}\n"
+    )
+    try:
+        response = rewriter.invoke(prompt)
+        payload = _parse_json_object(getattr(response, "content", response))
+    except Exception:
+        payload = {}
+
+    translated = _sanitize_query_term(payload.get("query") or "")
+    if translated and not _contains_non_ascii(translated) and not _looks_like_broken_placeholder(translated):
+        return translated
+    return ""
+
+
 def _build_arxiv_query(filters: dict[str, Any]) -> str:
     parts: list[str] = []
+    translated_topic = _translate_search_term(filters.get("topic"))
+    translated_title = _translate_search_term(filters.get("paper_title"))
+    translated_author = _translate_search_term(filters.get("author"))
+    translated_fallback = _translate_search_term(filters.get("question"))
 
-    if filters.get("paper_title"):
-        parts.append(f'ti:"{_sanitize_query_term(filters["paper_title"])}"')
-    if filters.get("topic"):
-        parts.append(f'all:"{_sanitize_query_term(filters["topic"])}"')
-    if filters.get("author"):
-        parts.append(f'au:"{_sanitize_query_term(filters["author"])}"')
+    if translated_title:
+        parts.append(f'ti:"{translated_title}"')
+    if translated_topic:
+        parts.append(f'all:"{translated_topic}"')
+    if translated_author:
+        parts.append(f'au:"{translated_author}"')
     if filters.get("category"):
         category = filters["category"]
         if _looks_like_category(category):
             parts.append(f"cat:{category}")
         else:
-            parts.append(f'all:"{_sanitize_query_term(category)}"')
+            translated_category = _translate_search_term(category)
+            if translated_category:
+                parts.append(f'all:"{translated_category}"')
 
     if not parts:
-        fallback = filters.get("question") or "research papers"
-        parts.append(f'all:"{_sanitize_query_term(fallback)}"')
+        fallback = translated_fallback or "research papers"
+        parts.append(f'all:"{fallback}"')
 
     return " AND ".join(parts)
 

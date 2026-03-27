@@ -8,9 +8,11 @@ from typing import Any
 import requests
 from langchain_core.documents import Document
 from pypdf import PdfReader
+from sqlalchemy import text
 
-from database import DATA_DIR, HYBRID_INDEX_PATH, get_vector_db
+from database import DATA_DIR, get_vector_db
 from research_harness import CURRENT_YEAR
+from storage import ensure_structured_storage_ready, get_structured_store_engine, now_utc_timestamp
 
 DOWNLOAD_TIMEOUT_SECONDS = 15
 MIN_FULLTEXT_LENGTH = 800
@@ -269,24 +271,32 @@ def build_fulltext_documents(candidate: dict[str, Any], path: str, safe_title: s
 
 
 def load_sparse_records() -> list[dict[str, Any]]:
-    if not os.path.exists(HYBRID_INDEX_PATH):
-        return []
+    ensure_structured_storage_ready()
+    with get_structured_store_engine().connect() as connection:
+        rows = connection.execute(
+            text(
+                """
+                SELECT chunk_id, arxiv_id, record_type, page_content, metadata
+                FROM hybrid_chunks
+                WHERE record_type = :record_type
+                ORDER BY created_at ASC, chunk_id ASC
+                """
+            ),
+            {"record_type": "fulltext_chunk"},
+        ).fetchall()
 
     records_by_id: dict[str, dict[str, Any]] = {}
-    with open(HYBRID_INDEX_PATH, "r", encoding="utf-8") as handle:
-        for line in handle:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                record = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if record.get("record_type") != "fulltext_chunk":
-                continue
-            chunk_id = str(record.get("chunk_id") or "")
-            if chunk_id:
-                records_by_id[chunk_id] = record
+    for row in rows:
+        chunk_id = str(row[0] or "")
+        if not chunk_id:
+            continue
+        records_by_id[chunk_id] = {
+            "chunk_id": chunk_id,
+            "arxiv_id": str(row[1] or ""),
+            "record_type": str(row[2] or "fulltext_chunk"),
+            "page_content": str(row[3] or ""),
+            "metadata": json.loads(row[4]) if row[4] else {},
+        }
 
     return list(records_by_id.values())
 
@@ -295,21 +305,56 @@ def append_sparse_records(records: list[dict[str, Any]]) -> int:
     if not records:
         return 0
 
-    os.makedirs(os.path.dirname(HYBRID_INDEX_PATH), exist_ok=True)
+    ensure_structured_storage_ready()
     existing_ids = {record["chunk_id"] for record in load_sparse_records()}
     new_records = [record for record in records if record["chunk_id"] not in existing_ids]
     if not new_records:
         return 0
 
-    with open(HYBRID_INDEX_PATH, "a", encoding="utf-8") as handle:
-        for record in new_records:
-            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+    payloads = [
+        {
+            "chunk_id": str(record["chunk_id"]),
+            "arxiv_id": str(record.get("arxiv_id") or ""),
+            "record_type": str(record.get("record_type") or "fulltext_chunk"),
+            "page_content": str(record.get("page_content") or ""),
+            "metadata": json.dumps(record.get("metadata", {}), ensure_ascii=False),
+            "created_at": now_utc_timestamp(),
+        }
+        for record in new_records
+    ]
+
+    with get_structured_store_engine().begin() as connection:
+        connection.execute(
+            text(
+                """
+                INSERT INTO hybrid_chunks(
+                    chunk_id, arxiv_id, record_type, page_content, metadata, created_at
+                )
+                VALUES (
+                    :chunk_id, :arxiv_id, :record_type, :page_content, :metadata, :created_at
+                )
+                """
+            ),
+            payloads,
+        )
 
     return len(new_records)
 
 
 def paper_already_indexed(arxiv_id: str) -> bool:
-    return any(record.get("arxiv_id") == arxiv_id for record in load_sparse_records())
+    ensure_structured_storage_ready()
+    with get_structured_store_engine().connect() as connection:
+        count = connection.execute(
+            text(
+                """
+                SELECT count(*)
+                FROM hybrid_chunks
+                WHERE arxiv_id = :arxiv_id AND record_type = :record_type
+                """
+            ),
+            {"arxiv_id": arxiv_id, "record_type": "fulltext_chunk"},
+        ).scalar_one()
+    return int(count) > 0
 
 
 def _bm25_score(query_tokens: list[str], document_tokens: list[str], document_frequency: dict[str, int], corpus_size: int, avg_doc_length: float) -> float:

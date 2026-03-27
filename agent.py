@@ -1,7 +1,8 @@
+import atexit
+import contextlib
 import json
 import operator
 import os
-import sqlite3
 import time
 from typing import Annotated, Any, List
 from uuid import uuid4
@@ -10,10 +11,15 @@ from typing_extensions import TypedDict
 
 from conversation_memory import load_turn_memories, search_turn_memories, store_turn_memory
 from research_harness import build_execution_plan, build_structured_request
+from storage import build_agent_checkpointer
+
+_CHECKPOINTER_STACK = contextlib.ExitStack()
+atexit.register(_CHECKPOINTER_STACK.close)
 
 
 class AgentState(TypedDict):
     input: str
+    user_id: str
     thread_id: str
     normalized_request: dict
     approved_plan: List[dict]
@@ -25,11 +31,9 @@ class AgentState(TypedDict):
     messages: Annotated[List[Any], operator.add]
     metrics: Annotated[dict, operator.ior]
 
-
 def create_research_agent():
     from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
     from langchain_openai import ChatOpenAI
-    from langgraph.checkpoint.sqlite import SqliteSaver
     from langgraph.graph import END, START, StateGraph
     from langgraph.prebuilt import ToolNode
 
@@ -107,16 +111,17 @@ def create_research_agent():
     def memory_router_node(state: AgentState):
         start = time.time()
         latest_user_input = _get_latest_user_input(state)
+        user_id = state.get("user_id")
         thread_id = state.get("thread_id") or "default"
-        candidates = search_turn_memories(thread_id, latest_user_input, limit=4)
+        candidates = search_turn_memories(user_id, thread_id, latest_user_input, limit=4)
         recalled_memories: list[dict[str, Any]] = []
 
         if candidates:
             router_prompt = (
                 "You are deciding whether the agent should recall long-term conversation memory.\n"
                 "Return JSON only with keys: use_memory, selected_ids, reason.\n"
-                "Use memory only when the current user turn depends on earlier decisions, unresolved tasks, references like "
-                "'continue', 'same as before', 'that paper', prior preferences, or earlier constraints.\n"
+                "Use memory only when the current user turn depends on earlier decisions, unresolved tasks, "
+                "references like 'continue', 'same as before', 'that paper', prior preferences, or earlier constraints.\n"
                 "selected_ids must contain only ids from the candidate list.\n\n"
                 f"recent_dialogue:\n{_format_recent_dialogue(state.get('messages', []), limit=4)}\n\n"
                 f"latest_user_input:\n{latest_user_input}\n\n"
@@ -129,7 +134,7 @@ def create_research_agent():
                         HumanMessage(content=router_prompt),
                     ]
                 )
-                router_payload = _parse_planner_payload(router_response.content)
+                router_payload = _parse_json_object(getattr(router_response, "content", router_response))
             except Exception:
                 router_payload = {}
 
@@ -142,7 +147,7 @@ def create_research_agent():
                 selected_ids = [candidates[0]["memory_id"]]
 
             if router_payload.get("use_memory") or selected_ids:
-                recalled_memories = load_turn_memories(thread_id, selected_ids[:2])
+                recalled_memories = load_turn_memories(user_id, thread_id, selected_ids[:2])
 
         return {
             "memory_candidates": candidates,
@@ -161,6 +166,7 @@ def create_research_agent():
             '"clarification_question":null,"ignored_intents":[]}\n'
             "Rules:\n"
             "- Use null for missing fields.\n"
+            "- Do not invent paper titles, authors, years, categories, or citation thresholds.\n"
             "- citation_count means the minimum desired citation threshold.\n"
             "- If the user asks for recent or latest work, keep year as null unless the user gave an explicit year.\n"
             "- category should prefer an arXiv code such as cs.CV or cs.CL when obvious.\n"
@@ -172,8 +178,10 @@ def create_research_agent():
             [
                 SystemMessage(
                     content=(
-                        "You are a research request normalizer. Keep user context from recent conversation when needed. "
-                        "Output only strict JSON and do not include explanations."
+                        "You are a research request normalizer for a tool-using research agent. "
+                        "Use conversation history and recalled memory only when needed to resolve references. "
+                        "Output one strict JSON object only and never add prose. "
+                        "Do not invent missing facts."
                     )
                 ),
                 HumanMessage(
@@ -187,7 +195,7 @@ def create_research_agent():
             ]
         )
 
-        planner_payload = _parse_planner_payload(response.content)
+        planner_payload = _parse_json_object(getattr(response, "content", response))
         normalized_request = build_structured_request(raw_user_input, planner_payload)
         approved_plan = build_execution_plan(normalized_request)
         return {
@@ -230,10 +238,10 @@ def create_research_agent():
 
         if isinstance(last_message, ToolMessage):
             tool_name = current_step["tool_name"] if current_step else "tool"
-            snapshot = str(last_message.content)[:1500]
+            snapshot = _truncate_text(getattr(last_message, "content", ""), 1500)
             past_steps = [f"{tool_name}: {snapshot}"]
         elif current_step and current_step["step_type"] == "respond":
-            past_steps = [str(last_message.content)[:800]]
+            past_steps = [_truncate_text(getattr(last_message, "content", ""), 800)]
         else:
             past_steps = []
 
@@ -244,7 +252,7 @@ def create_research_agent():
         if state.get("final_mode") == "passthrough":
             return {"metrics": {"04_Synthesizer_Final": round(time.time() - start, 2)}}
 
-        all_facts = "\n".join(state["past_steps"][-6:])
+        all_facts = "\n".join(state.get("past_steps", [])[-6:])
         normalized_request = state.get("normalized_request", {})
         risk_summary = ", ".join(state.get("risk_flags", [])) or "none"
         history_context = _format_recent_dialogue(state.get("messages", []), limit=6)
@@ -254,12 +262,28 @@ def create_research_agent():
             [
                 SystemMessage(
                     content=(
-                        "You are the final research assistant. Use the structured request, conversation context, "
-                        "risk flags, and collected tool facts to write a clear answer."
+                        "You are a careful research assistant. "
+                        "Answer using only the structured_request, explicit conversation context, recalled memory context, "
+                        "and tool_facts. Treat tool_facts as the highest-priority evidence. "
+                        "Recalled memory is secondary and may help with continuity, but it must not override direct tool evidence. "
+                        "Do not invent papers, authors, dates, datasets, metrics, experimental results, or conclusions "
+                        "that are not supported by the evidence. "
+                        "If evidence is incomplete or missing, say so explicitly. "
+                        "Distinguish clearly between supported facts and your own suggestions or inferences. "
+                        "If you make a suggestion, label it as a suggestion."
                     )
                 ),
                 HumanMessage(
                     content=(
+                        "Write a grounded answer for the user.\n"
+                        "Requirements:\n"
+                        "- First answer the user's actual request directly.\n"
+                        "- Use only supported information from tool_facts and explicit conversation context.\n"
+                        "- Use recalled_memory_context only for continuity, preferences, or prior confirmed decisions.\n"
+                        "- If the tools did not provide enough evidence, say what is known and what remains uncertain.\n"
+                        "- Never fabricate citations or missing details.\n"
+                        "- Prefer concise, factual writing over generic filler.\n"
+                        "- If helpful, end with one short next-step suggestion.\n\n"
                         f"conversation_context:\n{history_context}\n\n"
                         f"recalled_memory_context:\n{memory_context}\n\n"
                         f"structured_request:\n{json.dumps(normalized_request, ensure_ascii=False)}\n\n"
@@ -279,10 +303,12 @@ def create_research_agent():
         if not latest_user_input or not assistant_answer:
             return {"metrics": {"05_Memory_Write": round(time.time() - start, 2)}}
 
+        user_id = state.get("user_id")
         thread_id = state.get("thread_id") or "default"
         tool_outputs = _collect_tool_outputs(state)
         conversation_excerpt = _collect_conversation_excerpt(state)
         store_turn_memory(
+            user_id=user_id,
             thread_id=thread_id,
             user_input=latest_user_input,
             assistant_answer=assistant_answer,
@@ -310,11 +336,10 @@ def create_research_agent():
     workflow.add_edge("synthesizer", "memory_writer")
     workflow.add_edge("memory_writer", END)
 
-    connection = sqlite3.connect("agent_memory.db", check_same_thread=False)
-    return workflow.compile(checkpointer=SqliteSaver(connection))
+    return workflow.compile(checkpointer=build_agent_checkpointer(_CHECKPOINTER_STACK))
 
 
-def _parse_planner_payload(raw_content: str) -> dict:
+def _parse_json_object(raw_content: Any) -> dict:
     text = str(raw_content).strip()
     fenced = text.replace("```json", "").replace("```", "").strip()
     try:

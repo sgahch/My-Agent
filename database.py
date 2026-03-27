@@ -5,8 +5,7 @@ from langchain_chroma import Chroma
 from langchain_openai import OpenAIEmbeddings
 
 DATA_DIR = "./research_papers"
-DB_DIR = "./vector_db_storage"
-HYBRID_INDEX_PATH = os.path.join(DB_DIR, "hybrid_chunks.jsonl")
+DB_DIR = os.getenv("VECTOR_DB_DIR", "./vector_db_storage")
 
 for directory in (DATA_DIR, DB_DIR):
     if not os.path.exists(directory):

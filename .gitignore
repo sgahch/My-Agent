@@ -1,6 +1,15 @@
 .env
 __pycache__/
 vector_db_storage/
+app_storage.db
+app_storage.db-*
+agent_checkpoint.db
+agent_checkpoint.db-*
 agent_memory.db
 agent_memory.db-*
+conversation_memory.db
+conversation_memory.db-*
+main_stdout.log
+main_stderr.log
+runtime_main.log
 .ipynb_checkpoints/

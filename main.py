@@ -1,20 +1,73 @@
+import hashlib
+import hmac
 import json
 import os
-import uuid
+import re
 from functools import lru_cache
 from time import perf_counter
 from typing import Any, Iterator, Optional
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from research_harness import build_structured_request
+from storage import (
+    count_registered_users,
+    create_chat_thread,
+    create_user,
+    create_user_session,
+    derive_thread_title,
+    delete_user_session,
+    get_active_session,
+    get_chat_thread_for_user,
+    get_user_by_username,
+    list_chat_messages_for_user,
+    list_chat_threads_for_user,
+    save_chat_message,
+    touch_user_session,
+    update_chat_thread_activity,
+)
 
 load_dotenv()
 
-app = FastAPI(title="DeepResearch API Server", version="1.1.0")
+app = FastAPI(title="DeepResearch API Server", version="1.2.0")
+
+USERNAME_PATTERN = re.compile(r"^[a-zA-Z0-9_.-]{3,32}$")
+SESSION_COOKIE_NAME = os.getenv("SESSION_COOKIE_NAME", "deepresearch_session")
+PASSWORD_HASH_ITERATIONS = int(os.getenv("PASSWORD_HASH_ITERATIONS", "390000"))
+CONTEXT_FOLLOW_UP_HINTS = (
+    "继续",
+    "接着",
+    "然后",
+    "再",
+    "对比",
+    "比较",
+    "优劣势",
+    "优缺点",
+    "总结",
+    "概述",
+    "分析",
+    "归纳",
+    "这些",
+    "这两篇",
+    "这几篇",
+    "它们",
+    "刚才",
+    "上面",
+    "前面",
+    "之前",
+    "same",
+    "them",
+    "those",
+    "compare",
+    "comparison",
+    "summarize",
+    "summary",
+    "continue",
+    "follow up",
+)
 
 
 @lru_cache(maxsize=1)
@@ -47,23 +100,267 @@ class ResearchResponse(BaseModel):
     status: str
 
 
-@app.get("/")
-def read_root():
-    return {"status": "Online", "service": "DeepResearch AI Engine"}
+class RegisterRequest(BaseModel):
+    username: str
+    password: str
+    display_name: Optional[str] = None
+    email: Optional[str] = None
 
 
-def _preflight_request(query: str) -> tuple[dict[str, Any], float]:
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+class UserResponse(BaseModel):
+    user_id: str
+    username: str
+    display_name: Optional[str] = None
+    email: Optional[str] = None
+    created_at: str
+
+
+class AuthResponse(BaseModel):
+    user: UserResponse
+    session_token: str
+    expires_at: str
+
+
+class CreateThreadRequest(BaseModel):
+    title: Optional[str] = None
+
+
+class ThreadResponse(BaseModel):
+    thread_id: str
+    title: str
+    created_at: str
+    updated_at: str
+    last_query: Optional[str] = None
+    message_count: int = 0
+
+
+class ChatMessageResponse(BaseModel):
+    message_id: str
+    thread_id: str
+    user_id: str
+    role: str
+    content: str
+    metrics: dict
+    status: Optional[str] = None
+    created_at: str
+
+
+def _bool_env(name: str, default: bool = False) -> bool:
+    raw = str(os.getenv(name, str(default))).strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
+def _session_ttl_hours() -> int:
+    try:
+        return max(int(os.getenv("SESSION_TTL_HOURS", "168")), 1)
+    except ValueError:
+        return 168
+
+
+def _registration_open() -> bool:
+    return count_registered_users() == 0 or _bool_env("ALLOW_PUBLIC_REGISTRATION", default=False)
+
+
+def _normalize_username(username: str) -> str:
+    return str(username or "").strip().lower()
+
+
+def _validate_credentials_payload(username: str, password: str) -> tuple[str, str]:
+    normalized_username = _normalize_username(username)
+    if not USERNAME_PATTERN.fullmatch(normalized_username):
+        raise HTTPException(
+            status_code=422,
+            detail="Username must be 3-32 chars and contain only letters, numbers, dot, dash, or underscore.",
+        )
+    if len(str(password or "")) < 8:
+        raise HTTPException(status_code=422, detail="Password must be at least 8 characters.")
+    return normalized_username, str(password)
+
+
+def _hash_password(password: str) -> str:
+    salt = os.urandom(16)
+    derived = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PASSWORD_HASH_ITERATIONS)
+    return f"{PASSWORD_HASH_ITERATIONS}${salt.hex()}${derived.hex()}"
+
+
+def _verify_password(password: str, stored_hash: str) -> bool:
+    try:
+        raw_iterations, salt_hex, digest_hex = str(stored_hash or "").split("$", 2)
+        iterations = int(raw_iterations)
+        salt = bytes.fromhex(salt_hex)
+        expected = bytes.fromhex(digest_hex)
+    except Exception:
+        return False
+
+    candidate = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations)
+    return hmac.compare_digest(candidate, expected)
+
+
+def _public_user(user_row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "user_id": user_row["user_id"],
+        "username": user_row["username"],
+        "display_name": user_row.get("display_name"),
+        "email": user_row.get("email"),
+        "created_at": user_row["created_at"],
+    }
+
+
+def _set_session_cookie(response: Response, session_token: str, expires_at: str) -> None:
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=session_token,
+        httponly=True,
+        secure=_bool_env("SECURE_SESSION_COOKIES", default=False),
+        samesite="lax",
+        max_age=_session_ttl_hours() * 3600,
+    )
+    response.headers["X-Session-Expires-At"] = expires_at
+
+
+def _clear_session_cookie(response: Response) -> None:
+    response.delete_cookie(key=SESSION_COOKIE_NAME, samesite="lax")
+
+
+def _extract_session_token(
+    authorization: str | None,
+    session_cookie: str | None,
+) -> str | None:
+    if authorization:
+        scheme, _, token = authorization.partition(" ")
+        if scheme.lower() == "bearer" and token.strip():
+            return token.strip()
+    if session_cookie:
+        return session_cookie.strip()
+    return None
+
+
+def get_current_user(
+    authorization: str | None = Header(default=None),
+    session_cookie: str | None = Cookie(default=None, alias=SESSION_COOKIE_NAME),
+) -> dict[str, Any]:
+    session_token = _extract_session_token(authorization, session_cookie)
+    if not session_token:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+
+    session = get_active_session(session_token)
+    if not session:
+        raise HTTPException(status_code=401, detail="Session expired or invalid.")
+
+    touch_user_session(session_token)
+    return {
+        **session["user"],
+        "session_id": session["session_id"],
+        "session_expires_at": session["expires_at"],
+    }
+
+
+def _looks_like_contextual_follow_up(query: str) -> bool:
+    lowered = str(query or "").lower()
+    if any(hint in query or hint in lowered for hint in CONTEXT_FOLLOW_UP_HINTS):
+        return True
+    return bool(
+        re.search(
+            r"(?:找|搜|搜索|查|查找|检索).{0,12}(?:并|然后|再|对比|比较|总结|分析)",
+            str(query or ""),
+        )
+    )
+
+
+def _load_previous_structured_request(user_id: str, thread_id: str, current_query: str) -> dict[str, Any] | None:
+    messages = list_chat_messages_for_user(user_id, thread_id, limit=24)
+    for message in reversed(messages):
+        if message.get("role") != "user":
+            continue
+        content = str(message.get("content") or "").strip()
+        if not content or content == str(current_query or "").strip():
+            continue
+        candidate_request = build_structured_request(content, {})
+        if candidate_request.get("intent") == "clarify":
+            continue
+        if any(
+            [
+                candidate_request.get("topic"),
+                candidate_request.get("paper_title"),
+                candidate_request.get("author"),
+                candidate_request.get("category"),
+            ]
+        ):
+            candidate_request["source_query"] = content
+            return candidate_request
+    return None
+
+
+def _inherit_contextual_preflight(query: str, prior_request: dict[str, Any]) -> dict[str, Any]:
+    planner_payload = {
+        "intent": prior_request.get("intent"),
+        "topic": prior_request.get("topic"),
+        "paper_title": prior_request.get("paper_title"),
+        "author": prior_request.get("author"),
+        "year": prior_request.get("year"),
+        "category": prior_request.get("category"),
+        "citation_count": prior_request.get("citation_count"),
+        "count": prior_request.get("count"),
+    }
+    inherited_request = build_structured_request(query, planner_payload)
+    if inherited_request.get("intent") == "clarify":
+        return inherited_request
+
+    inherited_request["risk_flags"] = list(
+        dict.fromkeys(
+            [
+                *inherited_request.get("risk_flags", []),
+                "context_inherited_from_previous_turn",
+            ]
+        )
+    )
+    inherited_request["context_source_query"] = prior_request.get("source_query")
+
+    if inherited_request.get("paper_title"):
+        inherited_request["question"] = (
+            f"{query} | context_paper_title: {inherited_request['paper_title']}"
+        )
+    elif inherited_request.get("topic"):
+        inherited_request["question"] = (
+            f"{query} | context_topic: {inherited_request['topic']}"
+        )
+
+    return inherited_request
+
+
+def _preflight_request(
+    query: str,
+    user_id: str | None = None,
+    thread_id: str | None = None,
+) -> tuple[dict[str, Any], float]:
     started_at = perf_counter()
     heuristic_request = build_structured_request(query, {})
+    if (
+        heuristic_request.get("intent") == "clarify"
+        and user_id
+        and thread_id
+        and _looks_like_contextual_follow_up(query)
+    ):
+        prior_request = _load_previous_structured_request(user_id, thread_id, query)
+        if prior_request:
+            inherited_request = _inherit_contextual_preflight(query, prior_request)
+            if inherited_request.get("intent") != "clarify":
+                heuristic_request = inherited_request
     latency = round(perf_counter() - started_at, 4)
     return heuristic_request, latency
 
 
-def _base_agent_input(query: str, preflight_latency: float, thread_id: str) -> dict[str, Any]:
+def _base_agent_input(query: str, preflight_latency: float, thread_id: str, user_id: str) -> dict[str, Any]:
     from langchain_core.messages import HumanMessage
 
     return {
         "input": query,
+        "user_id": user_id,
         "thread_id": thread_id,
         "messages": [HumanMessage(content=query)],
         "metrics": {"00_Harness_Preflight": preflight_latency},
@@ -110,7 +407,53 @@ def _sse_event(event: str, payload: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {body}\n\n"
 
 
-def _stream_updates(current_thread_id: str, query: str, preflight_latency: float) -> Iterator[str]:
+def _resolve_thread_for_user(user_id: str, requested_thread_id: str | None, query: str) -> dict[str, Any]:
+    if requested_thread_id:
+        thread = get_chat_thread_for_user(user_id, requested_thread_id)
+        if not thread:
+            raise HTTPException(status_code=404, detail="Chat thread not found.")
+        updated_thread = update_chat_thread_activity(requested_thread_id, query=query)
+        return updated_thread or thread
+
+    return create_chat_thread(
+        user_id=user_id,
+        title=derive_thread_title(query),
+        last_query=query,
+    )
+
+
+def _persist_user_message(user_id: str, thread_id: str, query: str) -> None:
+    save_chat_message(
+        user_id=user_id,
+        thread_id=thread_id,
+        role="user",
+        content=query,
+    )
+
+
+def _persist_assistant_message(
+    user_id: str,
+    thread_id: str,
+    answer: str,
+    metrics: dict[str, Any],
+    status: str,
+) -> None:
+    save_chat_message(
+        user_id=user_id,
+        thread_id=thread_id,
+        role="assistant",
+        content=answer,
+        metrics=metrics,
+        status=status,
+    )
+
+
+def _stream_updates(
+    current_user_id: str,
+    current_thread_id: str,
+    query: str,
+    preflight_latency: float,
+) -> Iterator[str]:
     metrics: dict[str, Any] = {"00_Harness_Preflight": preflight_latency}
     status = "success"
     final_answer = ""
@@ -130,7 +473,7 @@ def _stream_updates(current_thread_id: str, query: str, preflight_latency: float
     try:
         executor = get_agent_executor()
         for chunk in executor.stream(
-            _base_agent_input(query, preflight_latency, current_thread_id),
+            _base_agent_input(query, preflight_latency, current_thread_id, current_user_id),
             config=config,
             stream_mode="updates",
         ):
@@ -241,7 +584,10 @@ def _stream_updates(current_thread_id: str, query: str, preflight_latency: float
         if not stream_started:
             try:
                 executor = get_agent_executor()
-                result = executor.invoke(_base_agent_input(query, preflight_latency, current_thread_id), config=config)
+                result = executor.invoke(
+                    _base_agent_input(query, preflight_latency, current_thread_id, current_user_id),
+                    config=config,
+                )
                 metrics.update(result.get("metrics", {}))
                 final_answer = _extract_final_answer(result.get("messages", []))
                 yield _sse_event(
@@ -274,6 +620,7 @@ def _stream_updates(current_thread_id: str, query: str, preflight_latency: float
         final_answer = "Analysis completed, but no final synthesized answer was captured from the stream."
 
     if status != "error":
+        _persist_assistant_message(current_user_id, current_thread_id, final_answer, metrics, status)
         yield _sse_event(
             "final",
             {
@@ -285,44 +632,175 @@ def _stream_updates(current_thread_id: str, query: str, preflight_latency: float
         )
 
 
-def _invoke_once(req: ResearchRequest) -> ResearchResponse:
-    current_thread_id = req.thread_id or str(uuid.uuid4())
-    heuristic_request, preflight_latency = _preflight_request(req.query)
+def _invoke_once(req: ResearchRequest, current_user: dict[str, Any]) -> ResearchResponse:
+    thread = _resolve_thread_for_user(current_user["user_id"], req.thread_id, req.query)
+    current_thread_id = thread["thread_id"]
+    heuristic_request, preflight_latency = _preflight_request(
+        req.query,
+        user_id=current_user["user_id"],
+        thread_id=current_thread_id,
+    )
+    _persist_user_message(current_user["user_id"], current_thread_id, req.query)
     config = {"configurable": {"thread_id": current_thread_id}}
 
     if heuristic_request["intent"] == "clarify":
+        metrics = {"00_Harness_Preflight": preflight_latency}
+        _persist_assistant_message(
+            current_user["user_id"],
+            current_thread_id,
+            heuristic_request["response"],
+            metrics,
+            "clarify",
+        )
         return ResearchResponse(
             thread_id=current_thread_id,
             answer=heuristic_request["response"],
-            metrics={"00_Harness_Preflight": preflight_latency},
+            metrics=metrics,
             status="clarify",
         )
 
-    result = get_agent_executor().invoke(_base_agent_input(req.query, preflight_latency, current_thread_id), config=config)
+    result = get_agent_executor().invoke(
+        _base_agent_input(req.query, preflight_latency, current_thread_id, current_user["user_id"]),
+        config=config,
+    )
+    answer = _extract_final_answer(result.get("messages", []))
+    metrics = result.get("metrics", {})
+    _persist_assistant_message(current_user["user_id"], current_thread_id, answer, metrics, "success")
     return ResearchResponse(
         thread_id=current_thread_id,
-        answer=_extract_final_answer(result.get("messages", [])),
-        metrics=result.get("metrics", {}),
+        answer=answer,
+        metrics=metrics,
         status="success",
     )
 
 
-@app.post("/v1/chat", response_model=ResearchResponse)
-async def chat_with_agent(req: ResearchRequest):
+@app.get("/")
+def read_root():
+    return {
+        "status": "Online",
+        "service": "DeepResearch AI Engine",
+        "registration_open": _registration_open(),
+    }
+
+
+@app.post("/auth/register", response_model=AuthResponse)
+def register(request: RegisterRequest, response: Response):
+    if not _registration_open():
+        raise HTTPException(status_code=403, detail="Public registration is disabled.")
+
+    username, password = _validate_credentials_payload(request.username, request.password)
     try:
-        return _invoke_once(req)
+        user = create_user(
+            username=username,
+            password_hash=_hash_password(password),
+            display_name=request.display_name,
+            email=request.email,
+        )
+    except ValueError as exc:
+        if str(exc) == "username_already_exists":
+            raise HTTPException(status_code=409, detail="Username already exists.") from exc
+        raise
+
+    session = create_user_session(user["user_id"], ttl_hours=_session_ttl_hours())
+    _set_session_cookie(response, session["session_id"], session["expires_at"])
+    return {
+        "user": _public_user(user),
+        "session_token": session["session_id"],
+        "expires_at": session["expires_at"],
+    }
+
+
+@app.post("/auth/login", response_model=AuthResponse)
+def login(request: LoginRequest, response: Response):
+    username, password = _validate_credentials_payload(request.username, request.password)
+    user = get_user_by_username(username)
+    if not user or not _verify_password(password, user.get("password_hash", "")):
+        raise HTTPException(status_code=401, detail="Invalid username or password.")
+
+    session = create_user_session(user["user_id"], ttl_hours=_session_ttl_hours())
+    _set_session_cookie(response, session["session_id"], session["expires_at"])
+    return {
+        "user": _public_user(user),
+        "session_token": session["session_id"],
+        "expires_at": session["expires_at"],
+    }
+
+
+@app.post("/auth/logout")
+def logout(
+    response: Response,
+    authorization: str | None = Header(default=None),
+    session_cookie: str | None = Cookie(default=None, alias=SESSION_COOKIE_NAME),
+):
+    session_token = _extract_session_token(authorization, session_cookie)
+    if session_token:
+        delete_user_session(session_token)
+    _clear_session_cookie(response)
+    return {"status": "logged_out"}
+
+
+@app.get("/auth/me", response_model=UserResponse)
+def me(current_user: dict[str, Any] = Depends(get_current_user)):
+    return _public_user(current_user)
+
+
+@app.get("/v1/threads", response_model=list[ThreadResponse])
+def list_threads(current_user: dict[str, Any] = Depends(get_current_user)):
+    return list_chat_threads_for_user(current_user["user_id"])
+
+
+@app.post("/v1/threads", response_model=ThreadResponse)
+def create_thread(req: CreateThreadRequest, current_user: dict[str, Any] = Depends(get_current_user)):
+    thread = create_chat_thread(
+        user_id=current_user["user_id"],
+        title=req.title or "New chat",
+    )
+    return {**thread, "message_count": 0}
+
+
+@app.get("/v1/threads/{thread_id}/messages", response_model=list[ChatMessageResponse])
+def get_thread_messages(thread_id: str, current_user: dict[str, Any] = Depends(get_current_user)):
+    thread = get_chat_thread_for_user(current_user["user_id"], thread_id)
+    if not thread:
+        raise HTTPException(status_code=404, detail="Chat thread not found.")
+    return list_chat_messages_for_user(current_user["user_id"], thread_id)
+
+
+@app.post("/v1/chat", response_model=ResearchResponse)
+async def chat_with_agent(req: ResearchRequest, current_user: dict[str, Any] = Depends(get_current_user)):
+    try:
+        return _invoke_once(req, current_user)
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 @app.post("/v1/chat/stream")
-async def chat_with_agent_stream(req: ResearchRequest):
-    current_thread_id = req.thread_id or str(uuid.uuid4())
-    heuristic_request, preflight_latency = _preflight_request(req.query)
+async def chat_with_agent_stream(
+    req: ResearchRequest,
+    current_user: dict[str, Any] = Depends(get_current_user),
+):
+    thread = _resolve_thread_for_user(current_user["user_id"], req.thread_id, req.query)
+    current_thread_id = thread["thread_id"]
+    heuristic_request, preflight_latency = _preflight_request(
+        req.query,
+        user_id=current_user["user_id"],
+        thread_id=current_thread_id,
+    )
+    _persist_user_message(current_user["user_id"], current_thread_id, req.query)
 
     if heuristic_request["intent"] == "clarify":
+        metrics = {"00_Harness_Preflight": preflight_latency}
+        _persist_assistant_message(
+            current_user["user_id"],
+            current_thread_id,
+            heuristic_request["response"],
+            metrics,
+            "clarify",
+        )
         stream = iter(
             [
                 _sse_event(
@@ -339,14 +817,14 @@ async def chat_with_agent_stream(req: ResearchRequest):
                     {
                         "thread_id": current_thread_id,
                         "answer": heuristic_request["response"],
-                        "metrics": {"00_Harness_Preflight": preflight_latency},
+                        "metrics": metrics,
                         "status": "clarify",
                     },
                 ),
             ]
         )
     else:
-        stream = _stream_updates(current_thread_id, req.query, preflight_latency)
+        stream = _stream_updates(current_user["user_id"], current_thread_id, req.query, preflight_latency)
 
     return StreamingResponse(
         stream,

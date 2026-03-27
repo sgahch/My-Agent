@@ -1,74 +1,30 @@
 import json
 import math
 import os
-import sqlite3
 from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
 
 from langchain_openai import ChatOpenAI
+from sqlalchemy import bindparam, text
 
 from database import get_vector_db
+from storage import ensure_structured_storage_ready, get_structured_store_engine, now_utc_timestamp
 
-MEMORY_DB_PATH = "conversation_memory.db"
 MAX_MEMORY_CANDIDATES = 24
 HIGH_IMPORTANCE_THRESHOLD = 0.80
 MID_IMPORTANCE_THRESHOLD = 0.55
 
 
-def _connect() -> sqlite3.Connection:
-    connection = sqlite3.connect(MEMORY_DB_PATH)
-    connection.execute(
-        """
-        CREATE TABLE IF NOT EXISTS turn_memories (
-            memory_id TEXT PRIMARY KEY,
-            thread_id TEXT NOT NULL,
-            summary TEXT NOT NULL,
-            keywords TEXT NOT NULL,
-            full_payload TEXT NOT NULL,
-            compact_payload TEXT,
-            embedding TEXT,
-            importance_score REAL DEFAULT 0.5,
-            storage_tier TEXT DEFAULT 'salient',
-            memory_kind TEXT DEFAULT 'episodic',
-            access_count INTEGER DEFAULT 0,
-            recall_count INTEGER DEFAULT 0,
-            last_recalled_at TEXT,
-            created_at TEXT DEFAULT CURRENT_TIMESTAMP
-        )
-        """
-    )
-    _ensure_columns(
-        connection,
-        {
-            "compact_payload": "TEXT",
-            "importance_score": "REAL DEFAULT 0.5",
-            "storage_tier": "TEXT DEFAULT 'salient'",
-            "memory_kind": "TEXT DEFAULT 'episodic'",
-            "access_count": "INTEGER DEFAULT 0",
-            "recall_count": "INTEGER DEFAULT 0",
-            "last_recalled_at": "TEXT",
-        },
-    )
-    connection.execute(
-        "CREATE INDEX IF NOT EXISTS idx_turn_memories_thread_created ON turn_memories(thread_id, created_at)"
-    )
-    connection.execute(
-        "CREATE INDEX IF NOT EXISTS idx_turn_memories_thread_importance ON turn_memories(thread_id, importance_score)"
-    )
-    connection.commit()
-    return connection
+def _connect():
+    ensure_structured_storage_ready()
+    return get_structured_store_engine().connect()
 
 
-def _ensure_columns(connection: sqlite3.Connection, expected_columns: dict[str, str]) -> None:
-    existing_columns = {
-        row[1]
-        for row in connection.execute("PRAGMA table_info(turn_memories)").fetchall()
-    }
-    for column_name, column_def in expected_columns.items():
-        if column_name in existing_columns:
-            continue
-        connection.execute(f"ALTER TABLE turn_memories ADD COLUMN {column_name} {column_def}")
+def _memory_scope_sql(user_id: str | None) -> tuple[str, dict[str, Any]]:
+    if str(user_id or "").strip():
+        return "AND (user_id = :user_id OR user_id IS NULL)", {"user_id": user_id}
+    return "AND user_id IS NULL", {}
 
 
 def _make_memory_llm() -> ChatOpenAI | None:
@@ -413,6 +369,7 @@ def _composite_recall_score(
 
 
 def store_turn_memory(
+    user_id: str | None,
     thread_id: str,
     user_input: str,
     assistant_answer: str,
@@ -455,29 +412,38 @@ def store_turn_memory(
         },
     }
     memory_id = f"mem_{uuid4().hex[:10]}"
+    created_at = now_utc_timestamp()
 
     connection = _connect()
     try:
         connection.execute(
-            """
-            INSERT INTO turn_memories(
-                memory_id, thread_id, summary, keywords, full_payload, compact_payload, embedding,
-                importance_score, storage_tier, memory_kind, access_count, recall_count, last_recalled_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, NULL)
-            """,
-            (
-                memory_id,
-                thread_id,
-                summary,
-                _serialize_json(keywords),
-                _serialize_json(full_payload),
-                _serialize_json(compact_payload),
-                _serialize_embedding(embedding),
-                importance_score,
-                storage_tier,
-                memory_kind,
+            text(
+                """
+                INSERT INTO turn_memories(
+                    memory_id, user_id, thread_id, summary, keywords, full_payload, compact_payload, embedding,
+                    importance_score, storage_tier, memory_kind, access_count, recall_count,
+                    last_recalled_at, created_at
+                )
+                VALUES (
+                    :memory_id, :user_id, :thread_id, :summary, :keywords, :full_payload, :compact_payload, :embedding,
+                    :importance_score, :storage_tier, :memory_kind, 0, 0, NULL, :created_at
+                )
+                """
             ),
+            {
+                "memory_id": memory_id,
+                "user_id": user_id,
+                "thread_id": thread_id,
+                "summary": summary,
+                "keywords": _serialize_json(keywords),
+                "full_payload": _serialize_json(full_payload),
+                "compact_payload": _serialize_json(compact_payload),
+                "embedding": _serialize_embedding(embedding),
+                "importance_score": importance_score,
+                "storage_tier": storage_tier,
+                "memory_kind": memory_kind,
+                "created_at": created_at,
+            },
         )
         connection.commit()
     finally:
@@ -493,32 +459,41 @@ def store_turn_memory(
     }
 
 
-def search_turn_memories(thread_id: str, query: str, limit: int = 4) -> list[dict[str, Any]]:
+def search_turn_memories(
+    user_id: str | None,
+    thread_id: str,
+    query: str,
+    limit: int = 4,
+) -> list[dict[str, Any]]:
     if not str(query or "").strip():
         return []
 
+    scope_sql, scope_params = _memory_scope_sql(user_id)
     connection = _connect()
     try:
         rows = connection.execute(
-            """
-            SELECT
-                memory_id,
-                summary,
-                keywords,
-                compact_payload,
-                embedding,
-                importance_score,
-                storage_tier,
-                memory_kind,
-                access_count,
-                recall_count,
-                created_at
-            FROM turn_memories
-            WHERE thread_id = ?
-            ORDER BY created_at DESC
-            LIMIT ?
-            """,
-            (thread_id, MAX_MEMORY_CANDIDATES),
+            text(
+                f"""
+                SELECT
+                    memory_id,
+                    summary,
+                    keywords,
+                    compact_payload,
+                    embedding,
+                    importance_score,
+                    storage_tier,
+                    memory_kind,
+                    access_count,
+                    recall_count,
+                    created_at
+                FROM turn_memories
+                WHERE thread_id = :thread_id
+                  {scope_sql}
+                ORDER BY created_at DESC
+                LIMIT :limit
+                """
+            ),
+            {**scope_params, "thread_id": thread_id, "limit": MAX_MEMORY_CANDIDATES},
         ).fetchall()
 
         if not rows:
@@ -589,9 +564,11 @@ def search_turn_memories(thread_id: str, query: str, limit: int = 4) -> list[dic
         scored.sort(key=lambda item: item["score"], reverse=True)
         selected = scored[:limit]
         if selected:
-            connection.executemany(
-                "UPDATE turn_memories SET access_count = access_count + 1 WHERE memory_id = ?",
-                [(item["memory_id"],) for item in selected],
+            connection.execute(
+                text(
+                    "UPDATE turn_memories SET access_count = access_count + 1 WHERE memory_id = :memory_id"
+                ),
+                [{"memory_id": item["memory_id"]} for item in selected],
             )
             connection.commit()
         return selected
@@ -634,43 +611,56 @@ def _select_payload_for_tier(
     }
 
 
-def load_turn_memories(thread_id: str, memory_ids: list[str], detail_mode: str = "auto") -> list[dict[str, Any]]:
+def load_turn_memories(
+    user_id: str | None,
+    thread_id: str,
+    memory_ids: list[str],
+    detail_mode: str = "auto",
+) -> list[dict[str, Any]]:
     if not memory_ids:
         return []
 
-    placeholders = ", ".join("?" for _ in memory_ids)
-    parameters: list[Any] = [thread_id, *memory_ids]
+    scope_sql, scope_params = _memory_scope_sql(user_id)
     connection = _connect()
     try:
         rows = connection.execute(
-            f"""
-            SELECT
-                memory_id,
-                summary,
-                keywords,
-                full_payload,
-                compact_payload,
-                importance_score,
-                storage_tier,
-                memory_kind,
-                access_count,
-                recall_count,
-                created_at
-            FROM turn_memories
-            WHERE thread_id = ? AND memory_id IN ({placeholders})
-            """,
-            parameters,
+            text(
+                f"""
+                SELECT
+                    memory_id,
+                    summary,
+                    keywords,
+                    full_payload,
+                    compact_payload,
+                    importance_score,
+                    storage_tier,
+                    memory_kind,
+                    access_count,
+                    recall_count,
+                    created_at
+                FROM turn_memories
+                WHERE thread_id = :thread_id
+                  {scope_sql}
+                  AND memory_id IN :memory_ids
+                """
+            ).bindparams(bindparam("memory_ids", expanding=True)),
+            {**scope_params, "thread_id": thread_id, "memory_ids": memory_ids},
         ).fetchall()
 
         if rows:
-            timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-            connection.executemany(
-                """
-                UPDATE turn_memories
-                SET recall_count = recall_count + 1, last_recalled_at = ?
-                WHERE memory_id = ?
-                """,
-                [(timestamp, memory_id) for memory_id in memory_ids],
+            timestamp = now_utc_timestamp()
+            connection.execute(
+                text(
+                    """
+                    UPDATE turn_memories
+                    SET recall_count = recall_count + 1, last_recalled_at = :timestamp
+                    WHERE memory_id = :memory_id
+                    """
+                ),
+                [
+                    {"timestamp": timestamp, "memory_id": memory_id}
+                    for memory_id in memory_ids
+                ],
             )
             connection.commit()
     finally:
