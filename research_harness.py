@@ -13,11 +13,39 @@ DEFAULT_REWRITE_LIMIT = 1
 DEFAULT_MIN_RELEVANCE = 0.35
 
 SUMMARY_HINTS = ("summarize", "summary", "analyze", "analysis", "overview", "总结", "概述", "分析", "解读")
-LOCAL_DB_HINTS = ("local db", "vector db", "database", "knowledge base", "本地库", "向量库", "数据库", "已下载")
+LOCAL_DB_HINTS = (
+    "local db",
+    "local database",
+    "vector db",
+    "vector database",
+    "local knowledge base",
+    "our database",
+    "my database",
+    "indexed papers",
+    "downloaded papers",
+    "downloaded pdfs",
+    "本地库",
+    "向量库",
+    "数据库",
+    "已下载",
+)
 SEARCH_HINTS = (
     "search",
     "find",
     "look up",
+    "recommend",
+    "study",
+    "studies",
+    "research",
+    "resource",
+    "resources",
+    "dataset",
+    "datasets",
+    "tool",
+    "tools",
+    "where can i find",
+    "could you recommend",
+    "can you recommend",
     "paper",
     "papers",
     "article",
@@ -67,6 +95,9 @@ ARXIV_CATEGORY_PATTERN = re.compile(
     r"\b(?:astro-ph|cond-mat|cs|econ|eess|math|physics|q-bio|q-fin|stat)(?:\.[A-Za-z\-]+)?\b",
     re.IGNORECASE,
 )
+TECHNICAL_TOKEN_PATTERN = re.compile(
+    r"\b(?:[A-Z]{2,}[A-Za-z0-9+\-]*|[A-Za-z0-9+]+(?:[-/][A-Za-z0-9+]+)+|[A-Za-z]*\d+[A-Za-z0-9+\-]*)\b"
+)
 
 
 @dataclass(frozen=True)
@@ -109,15 +140,34 @@ def build_structured_request(raw_query: str, planner_payload: dict | None = None
         risk_flags,
     )
     author = _normalize_author(cleaned_payload["author"] or _extract_author(query), risk_flags)
-    category = _normalize_category(cleaned_payload["category"] or _extract_category(query), risk_flags)
-    paper_title = _normalize_text(cleaned_payload["paper_title"] or _extract_paper_title(query), 240, risk_flags, "paper_title")
-    topic = _normalize_text(cleaned_payload["topic"] or _extract_topic(query), 200, risk_flags, "topic")
+    explicit_category = _extract_category(query)
+    category = _normalize_category(explicit_category, risk_flags)
+    paper_title = _normalize_text(
+        cleaned_payload["paper_title"] or _extract_paper_title(query),
+        240,
+        risk_flags,
+        "paper_title",
+    )
+    heuristic_topic = _extract_topic(query)
+    topic = _choose_topic(cleaned_payload["topic"], heuristic_topic, query, risk_flags)
+    topic = _normalize_text(topic, 260, risk_flags, "topic")
+    topic = _clean_search_topic(topic)
+    if _looks_like_ai_agent_request(query, topic):
+        if not category:
+            category = "cs.AI"
+            risk_flags.append("category_defaulted_to_cs.AI_for_agent_query")
+        topic = _normalize_ai_agent_topic(topic, query)
 
     sort_mode = DEFAULT_SORT_MODE
     rewrite_limit = DEFAULT_REWRITE_LIMIT
     min_relevance_score = DEFAULT_MIN_RELEVANCE
 
-    if _is_local_db_query(query) or cleaned_payload["intent"] == "query_local_db":
+    planner_wants_local_db = cleaned_payload["intent"] == "query_local_db"
+    explicit_local_db = _is_local_db_query(query)
+    if planner_wants_local_db and not explicit_local_db:
+        risk_flags.append("planner_local_db_overruled")
+
+    if explicit_local_db:
         question = cleaned_payload["question"] or query
         return {
             "intent": "query_local_db",
@@ -176,6 +226,7 @@ def build_structured_request(raw_query: str, planner_payload: dict | None = None
             "author": author,
             "year": year,
             "category": category,
+            "category_strict": bool(explicit_category),
             "citation_count": citation_count,
             "count": count,
             "sort_mode": sort_mode,
@@ -206,6 +257,7 @@ def build_execution_plan(normalized_request: dict) -> list[dict]:
                     "author": normalized_request["author"],
                     "year": normalized_request["year"],
                     "category": normalized_request["category"],
+                    "category_strict": normalized_request.get("category_strict", False),
                     "citation_count": normalized_request["citation_count"],
                     "count": normalized_request["count"],
                     "sort_mode": normalized_request["sort_mode"],
@@ -415,7 +467,7 @@ def _normalize_category(value: str | None, risk_flags: list[str]) -> str | None:
         return parts[0].lower()
 
     for phrase, code in CATEGORY_ALIASES.items():
-        if phrase in cleaned:
+        if _phrase_in_text(phrase, cleaned):
             risk_flags.append(f"category_normalized_to_{code}")
             return code
 
@@ -423,9 +475,152 @@ def _normalize_category(value: str | None, risk_flags: list[str]) -> str | None:
     return value
 
 
+def _extract_technical_tokens(text: str) -> set[str]:
+    return {
+        token.lower()
+        for token in TECHNICAL_TOKEN_PATTERN.findall(str(text or ""))
+        if len(token) >= 2
+    }
+
+
+def _topic_specificity_score(topic: str | None, raw_query: str) -> int:
+    cleaned = _normalize_whitespace(topic or "")
+    if not cleaned:
+        return 0
+    word_count = len(cleaned.split())
+    score = min(word_count, 8)
+    technical_overlap = _extract_technical_tokens(cleaned) & _extract_technical_tokens(raw_query)
+    score += len(technical_overlap) * 2
+    if any(marker in cleaned.lower() for marker in (" with ", " using ", " via ", " based on ", " under ")):
+        score += 1
+    return score
+
+
+def _choose_topic(
+    planner_topic: str | None,
+    heuristic_topic: str | None,
+    raw_query: str,
+    risk_flags: list[str],
+) -> str | None:
+    normalized_planner = _clean_optional_text(planner_topic)
+    normalized_heuristic = _clean_optional_text(heuristic_topic)
+
+    if not normalized_planner:
+        return normalized_heuristic
+    if not normalized_heuristic:
+        return normalized_planner
+
+    lowered_planner = normalized_planner.lower()
+    lowered_heuristic = normalized_heuristic.lower()
+    if lowered_planner == lowered_heuristic:
+        return normalized_planner
+    if lowered_heuristic in lowered_planner:
+        return normalized_planner
+    if lowered_planner in lowered_heuristic:
+        risk_flags.append("topic_preserved_from_query")
+        return normalized_heuristic
+
+    planner_tokens = _extract_technical_tokens(normalized_planner)
+    heuristic_tokens = _extract_technical_tokens(normalized_heuristic)
+    raw_tokens = _extract_technical_tokens(raw_query)
+    planner_score = _topic_specificity_score(normalized_planner, raw_query)
+    heuristic_score = _topic_specificity_score(normalized_heuristic, raw_query)
+
+    if heuristic_score > planner_score + 1:
+        risk_flags.append("topic_preserved_from_query")
+        return normalized_heuristic
+    if heuristic_tokens & raw_tokens and not (planner_tokens & raw_tokens):
+        risk_flags.append("topic_preserved_from_query")
+        return normalized_heuristic
+    if len(normalized_heuristic) > len(normalized_planner) + 24 and heuristic_score >= planner_score:
+        risk_flags.append("topic_preserved_from_query")
+        return normalized_heuristic
+    return normalized_planner
+
+
+def _strip_search_request_wrapper(text: str) -> str:
+    cleaned = _normalize_whitespace(text)
+    patterns = (
+        r"^(?:what are some|which|what|where|how)\s+(?:research|papers?|studies|resources?|tools?|work)?\s*(?:that|which|on|for|about)?\s*",
+        r"^(?:are there (?:any|some)\s+)?(?:research\s+)?(?:papers?|studies|resources?|tools?|articles?|results?|work)\s+(?:that|which|on|for|about)?\s*",
+        r"^(?:which|what|where|how)\s+(?:research|papers?|studies|resources?|tools?|work)\s+(?:that|which|on|for|about|used|use|uses|utilized|improves?|improved|proved)?\s*",
+        r"^(?:could you|can you|would you|please)\s+(?:recommend|find|search|look up|direct me to)?\s*(?:research|papers?|studies|resources?|tools?|work)?\s*(?:that|which|on|for|about)?\s*",
+        r"^(?:could you|can you|would you|please)\s+(?:refer me to|suggest)\s+(?:research|papers?|studies|resources?|tools?|work)?\s*(?:that|which|on|for|about)?\s*",
+        r"^(?:where can i find|can you direct me to|could you direct me to)\s+",
+        r"^(?:is there (?:a|any)\s+(?:paper|study|research|work)\s+)(?:that|which|exploring|about)?\s*",
+        r"^(?:is there any|are there any)\s+",
+    )
+    for pattern in patterns:
+        cleaned = re.sub(pattern, "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"^(?:paper|papers|study|studies|research|resources?|tools?)\s+", "", cleaned, flags=re.IGNORECASE)
+    return cleaned.strip(" ,.;:?!")
+
+
+def _clean_search_topic(text: str | None) -> str | None:
+    cleaned = _strip_search_request_wrapper(text or "")
+    cleaned = re.sub(r"^(?:refer me to|suggest|suggest that|is a|is an)\s+", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\bfor the purposes of\b", " for ", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\b(?:the context of|context of)\b", " ", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"^\s*(?:a|an|the)\s+", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" ,.;:?!")
+    if cleaned.lower() in {"paper", "papers", "research", "studies", "study", "resources", "tools"}:
+        return None
+    return cleaned or None
+
+
+def _phrase_in_text(phrase: str, text: str) -> bool:
+    lowered_text = str(text or "").lower()
+    lowered_phrase = str(phrase or "").lower()
+    if not lowered_phrase:
+        return False
+    if lowered_phrase in {"ai", "ml", "cv"}:
+        return bool(re.search(rf"\b{re.escape(lowered_phrase)}\b", lowered_text))
+    if " " in lowered_phrase or "." in lowered_phrase or "-" in lowered_phrase:
+        return lowered_phrase in lowered_text
+    return bool(re.search(rf"\b{re.escape(lowered_phrase)}\b", lowered_text))
+
+
 def _has_any_hint(text: str, hints: tuple[str, ...]) -> bool:
     lowered = text.lower()
     return any(hint in text or hint in lowered for hint in hints)
+
+
+def _looks_like_ai_agent_request(query: str, topic: str | None) -> bool:
+    combined = f"{query or ''} {topic or ''}".lower()
+    if not combined.strip():
+        return False
+    agent_markers = (" agent", "agents", "agentic", "智能体")
+    if not any(marker in combined for marker in agent_markers):
+        return False
+    non_ai_markers = (
+        "anticancer",
+        "drug",
+        "drugs",
+        "chemical",
+        "chemotherapy",
+        "hepatitis",
+        "virus",
+        "bacteria",
+        "药物",
+        "抗癌",
+        "病毒",
+        "细菌",
+    )
+    if any(marker in combined for marker in non_ai_markers):
+        return False
+    return True
+
+
+def _normalize_ai_agent_topic(topic: str | None, query: str) -> str:
+    lowered_topic = str(topic or "").strip().lower()
+    lowered_query = str(query or "").strip().lower()
+    if any(marker in lowered_query for marker in ("latest", "recent", "newest", "最新", "最近")):
+        return "AI agents"
+    if lowered_topic in {"agent", "agents", "ai agent", "ai agents", "智能体"} or not lowered_topic:
+        return "AI agents"
+    if "agent" in lowered_topic and "ai" not in lowered_topic and "multi-agent" not in lowered_topic:
+        return f"AI {topic}"
+    return topic or "AI agents"
 
 
 def _is_local_db_query(text: str) -> bool:
@@ -439,7 +634,12 @@ def _looks_like_search_request(text: str) -> bool:
         or "论文" in text
         or "文献" in text
         or "papers" in lowered
+        or "studies" in lowered
+        or "research" in lowered
+        or "resources" in lowered
         or "arxiv" in lowered
+        or "recommend research" in lowered
+        or "where can i find" in lowered
         or bool(re.search(r"(?:找|搜|搜索|查|查找|检索).{0,12}(?:论文|文献|文章|资料|领域|方向|篇)?", text))
     )
 
@@ -500,7 +700,7 @@ def _extract_category(text: str) -> str | None:
 
     lowered = text.lower()
     for phrase, code in CATEGORY_ALIASES.items():
-        if phrase in lowered or phrase in text:
+        if _phrase_in_text(phrase, lowered):
             return code
     return None
 
@@ -523,6 +723,26 @@ def _extract_paper_title(text: str) -> str | None:
     quoted = re.search(r"[\"'“”‘’《](.+?)[\"'“”‘’》]", text)
     if quoted:
         return quoted.group(1).strip()
+
+    summary_style = re.search(
+        r"^(?:请)?(?:帮我|给我)?(?:总结|概述|解读|分析)(?:一下)?(?:这篇)?(?:论文|paper)?\s*[:：]?\s*(.+)$",
+        text,
+        re.IGNORECASE,
+    )
+    if summary_style:
+        candidate = summary_style.group(1).strip()
+        if candidate and candidate not in {"一下", "这篇", "论文"}:
+            return candidate.strip(" \"'“”‘’《》")
+
+    english_summary_style = re.search(
+        r"^(?:please\s+)?(?:summarize|summary\s+of|analyze|explain)\s+(?:the\s+paper\s+)?[:：]?\s*(.+)$",
+        text,
+        re.IGNORECASE,
+    )
+    if english_summary_style:
+        candidate = english_summary_style.group(1).strip()
+        if candidate:
+            return candidate.strip(" \"'“”‘’《》")
 
     exact_title = re.search(
         r"(?:title|paper title|标题)\s*(?:is|=|为|:|：)\s*([A-Za-z0-9][A-Za-z0-9 :,'\-]{3,240})",
@@ -565,13 +785,15 @@ def _extract_topic(text: str) -> str | None:
     if chinese:
         return _strip_topic_tail(chinese.group(1))
 
-    if "论文" in text or "papers" in text.lower():
-        cleaned = re.sub(r"\b(19\d{2}|20\d{2})\b", "", text)
-        cleaned = re.sub(r"(?:找|搜|搜索|检索|find|search|papers?|articles?|results?|给我|帮我)", "", cleaned, flags=re.IGNORECASE)
+    if _looks_like_search_request(text):
+        cleaned = re.sub(r"\b(19\d{2}|20\d{2})\b", "", _strip_search_request_wrapper(text))
+        cleaned = re.sub(r"(?:找|搜|搜索|检索|find|search|papers?|articles?|results?|studies|research|resources?|tools?|给我|帮我)", "", cleaned, flags=re.IGNORECASE)
         cleaned = re.sub(r"\bby\s+[A-Za-z][A-Za-z .'\-]{2,80}", "", cleaned, flags=re.IGNORECASE)
         cleaned = re.sub(r"(?:author|authors?)\s*[:：]\s*[A-Za-z][A-Za-z .'\-]{2,80}", "", cleaned, flags=re.IGNORECASE)
         cleaned = re.sub(r"(?:category|cat)\s*[:：]?\s*[A-Za-z.\-]+", "", cleaned, flags=re.IGNORECASE)
         cleaned = re.sub(r"(?:with at least|at least|more than|over)\s*\d+\s*(?:citations?|citation)", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\b(?:could|would|should|please|recommend|show|give|there|any|some|used|use|uses|utilized|improves?|improved|proved|first|find|look up)\b", " ", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"^\s*(?:that|which)\s+", "", cleaned, flags=re.IGNORECASE)
         cleaned = re.sub(r"\s+", " ", cleaned).strip(" ,.;:，。！？")
         if cleaned.lower() in {"please", "latest", "recent"}:
             return None

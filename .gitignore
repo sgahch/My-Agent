@@ -13,3 +13,10 @@ main_stdout.log
 main_stderr.log
 runtime_main.log
 .ipynb_checkpoints/
+eval_dataset/litsearch/.cache/
+eval_dataset/litsearch/query/
+eval_dataset/litsearch/runtime/
+eval_dataset/litsearch/litsearch_gold_titles.json
+eval_dataset/litsearch/litsearch_queries_enriched.jsonl
+eval_dataset/litsearch/reports/litsearch_eval_*
+research_papers/*.pdf

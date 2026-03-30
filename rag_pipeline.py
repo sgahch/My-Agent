@@ -95,13 +95,18 @@ def _embed_texts_in_batches(embeddings: Any, texts: list[str]) -> list[list[floa
 
 
 def download_pdf(candidate: dict[str, Any]) -> dict[str, Any] | None:
-    result = candidate["result"]
+    result = candidate.get("result")
+    pdf_url = candidate.get("pdf_url") or getattr(result, "pdf_url", None)
+    if not pdf_url:
+        return None
     safe_title = _safe_filename(candidate["title"])
     path = os.path.join(DATA_DIR, f"{safe_title}.pdf")
     try:
         if not os.path.exists(path):
-            response = requests.get(result.pdf_url, timeout=DOWNLOAD_TIMEOUT_SECONDS)
+            response = requests.get(pdf_url, timeout=DOWNLOAD_TIMEOUT_SECONDS)
             if response.status_code != 200:
+                return None
+            if not bytes(response.content[:5]).startswith(b"%PDF-"):
                 return None
             with open(path, "wb") as handle:
                 handle.write(response.content)

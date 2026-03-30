@@ -711,3 +711,38 @@ def load_turn_memories(
         }
 
     return [records_by_id[memory_id] for memory_id in memory_ids if memory_id in records_by_id]
+
+
+def load_recent_turn_memories(
+    user_id: str | None,
+    thread_id: str,
+    limit: int = 2,
+    detail_mode: str = "auto",
+) -> list[dict[str, Any]]:
+    if not str(thread_id or "").strip():
+        return []
+
+    safe_limit = max(1, int(limit))
+    scope_sql, scope_params = _memory_scope_sql(user_id)
+    connection = _connect()
+    try:
+        rows = connection.execute(
+            text(
+                f"""
+                SELECT memory_id
+                FROM turn_memories
+                WHERE thread_id = :thread_id
+                  {scope_sql}
+                ORDER BY created_at DESC
+                LIMIT :limit
+                """
+            ),
+            {**scope_params, "thread_id": thread_id, "limit": safe_limit},
+        ).fetchall()
+    finally:
+        connection.close()
+
+    memory_ids = [str(row[0]) for row in rows if row and row[0]]
+    if not memory_ids:
+        return []
+    return load_turn_memories(user_id, thread_id, memory_ids, detail_mode=detail_mode)
