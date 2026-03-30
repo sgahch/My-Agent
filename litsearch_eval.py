@@ -478,6 +478,7 @@ def _invoke_agent_case(
     record: dict[str, Any],
     probe_k: int,
     run_id: str,
+    enable_probe: bool = True,
 ) -> CaseOutcome:
     from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
@@ -540,13 +541,15 @@ def _invoke_agent_case(
         default_titles = _extract_ranked_titles(tool_output)
 
         rewrite_used = _max_attempt_number(tool_output) > 1
-        if tool_called and planner_args:
+        if enable_probe and tool_called and planner_args:
             probe_titles, probe_rewrite_used = _probe_structured_retrieval(
                 tools_module,
                 planner_args,
                 probe_k=probe_k,
             )
             rewrite_used = rewrite_used or probe_rewrite_used
+        else:
+            probe_titles = list(default_titles)
 
         return CaseOutcome(
             query_id=record["query_id"],
@@ -655,7 +658,13 @@ def _timestamp() -> str:
     return time.strftime("%Y%m%d_%H%M%S", time.localtime())
 
 
-def run_eval(max_cases: int, max_cases_per_capability: int, seed: int, probe_k: int) -> dict[str, Any]:
+def run_eval(
+    max_cases: int,
+    max_cases_per_capability: int,
+    seed: int,
+    probe_k: int,
+    enable_probe: bool = True,
+) -> dict[str, Any]:
     run_id = _timestamp()
     records = build_enriched_queries()
     selected_records = _select_cases(
@@ -674,13 +683,25 @@ def run_eval(max_cases: int, max_cases_per_capability: int, seed: int, probe_k: 
     outcomes: list[CaseOutcome] = []
 
     for index, record in enumerate(selected_records, start=1):
-        outcome = _invoke_agent_case(agent, tools_module, record, probe_k=probe_k, run_id=run_id)
+        print(
+            f"[case {index}/{len(selected_records)}] start {record['query_id']} "
+            f"bucket={record['capability_type']} probe={enable_probe}",
+            flush=True,
+        )
+        outcome = _invoke_agent_case(
+            agent,
+            tools_module,
+            record,
+            probe_k=probe_k,
+            run_id=run_id,
+            enable_probe=enable_probe,
+        )
         outcomes.append(outcome)
         print(
             f"[case {index}/{len(selected_records)}] {record['query_id']} "
             f"tool={outcome.tool_called} top3={outcome.top3_hit:.0f} "
             f"r20={outcome.recall_at_20:.2f} latency={outcome.latency_seconds:.2f}s "
-            f"bucket={record['capability_type']}"
+            f"bucket={record['capability_type']} probe={enable_probe}"
         )
 
     overall = _aggregate(outcomes)
@@ -708,6 +729,7 @@ def run_eval(max_cases: int, max_cases_per_capability: int, seed: int, probe_k: 
             "non_ingest_mode": True,
             "memory_disabled": True,
             "probe_k": probe_k,
+            "enable_probe": enable_probe,
         },
         "overall": overall,
         "by_specificity": by_specificity,
@@ -749,6 +771,11 @@ def main() -> None:
     )
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--probe-k", type=int, default=DEFAULT_PROBE_K)
+    parser.add_argument(
+        "--lightweight",
+        action="store_true",
+        help="skip the extra retrieval probe and score only from the agent-returned ranked results",
+    )
     args = parser.parse_args()
 
     records = build_enriched_queries()
@@ -765,6 +792,7 @@ def main() -> None:
         max_cases_per_capability=max(0, args.max_cases_per_capability),
         seed=args.seed,
         probe_k=max(5, args.probe_k),
+        enable_probe=not args.lightweight,
     )
 
 
