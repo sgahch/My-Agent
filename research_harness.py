@@ -63,6 +63,63 @@ SEARCH_HINTS = (
 )
 RECENT_HINTS = ("recent", "latest", "newest", "最近", "最新")
 
+# Small-talk / greetings that should never reach the agent or the clarify path.
+# Kept conservative on purpose: only unambiguous greetings, thanks, and meta probes.
+# Trailing punctuation class covers both half-width and full-width forms.
+_TRAIL = r"[!.。~!?？！。]?"
+CHITCHAT_PATTERNS = (
+    r"^\s*(hi|hello|hey|yo|hola)\b" + _TRAIL + r"\s*$",
+    r"^\s*(hi|hello|hey)\s+there\b" + _TRAIL + r"\s*$",
+    r"^\s*(你好|您好|嗨|哈喽|哈啰|在吗|在么|在不在)\s*" + _TRAIL + r"\s*$",
+    r"^\s*(thanks|thank you|thx|ty|cheers)\s*" + _TRAIL + r"\s*$",
+    r"^\s*(谢谢|多谢|感谢|辛苦了|太棒了|好的|收到)\s*" + _TRAIL + r"\s*$",
+    r"^\s*(test|testing|试试|测试|测试一下)\s*" + _TRAIL + r"\s*$",
+    r"^\s*(good\s+(morning|afternoon|evening))\s*" + _TRAIL + r"\s*$",
+    r"^\s*(早|早上好|下午好|晚上好)\s*" + _TRAIL + r"\s*$",
+)
+_CHITCHAT_RE = re.compile("|".join(CHITCHAT_PATTERNS), re.IGNORECASE)
+
+CHITCHAT_REPLIES = (
+    "你好！我是 DeepResearch Pro，一个论文研究助手。告诉我你想搜什么主题、哪位作者、或者哪篇文章要我总结就行。",
+    "Hi！准备好的话直接发研究问题吧——主题 / 标题 / 作者 / 类别都可以。",
+    "随时待命。试试这样问：「帮我找 3 篇关于扩散模型的最新论文」。",
+)
+
+
+def looks_like_chitchat(query: str) -> bool:
+    """Return True when the query is a greeting/thanks/probe with no research intent."""
+    return bool(_CHITCHAT_RE.search(str(query or "").strip()))
+
+
+def chitchat_reply() -> str:
+    """Pick a small-talk reply deterministically (no randomness, easier to test)."""
+    if not CHITCHAT_REPLIES:
+        return "Hello! Ask me about a paper, author, or topic."
+    index = int(time.time()) % len(CHITCHAT_REPLIES)
+    return CHITCHAT_REPLIES[index]
+
+
+def build_chitchat_request(raw_query: str) -> dict:
+    """Structured request used to short-circuit greetings before agent execution."""
+    return {
+        "intent": "chitchat",
+        "question": _normalize_whitespace(raw_query),
+        "topic": None,
+        "paper_title": None,
+        "author": None,
+        "year": None,
+        "category": None,
+        "citation_count": 0,
+        "count": None,
+        "sort_mode": None,
+        "rewrite_limit": 0,
+        "min_relevance_score": None,
+        "ignored_intents": [],
+        "risk_flags": ["chitchat_short_circuit"],
+        "final_mode": "respond",
+        "response": chitchat_reply(),
+    }
+
 CATEGORY_ALIASES = {
     "computer vision": "cs.CV",
     "vision": "cs.CV",
@@ -158,7 +215,7 @@ def build_structured_request(raw_query: str, planner_payload: dict | None = None
             risk_flags.append("category_defaulted_to_cs.AI_for_agent_query")
         topic = _normalize_ai_agent_topic(topic, query)
 
-    sort_mode = DEFAULT_SORT_MODE
+    sort_mode = "recency_then_relevance" if _mentions_recentness(query) else DEFAULT_SORT_MODE
     rewrite_limit = DEFAULT_REWRITE_LIMIT
     min_relevance_score = DEFAULT_MIN_RELEVANCE
 
@@ -192,10 +249,11 @@ def build_structured_request(raw_query: str, planner_payload: dict | None = None
         paper_title is not None and _has_any_hint(query, SUMMARY_HINTS)
     )
     if summary_request:
-        if not paper_title:
+        if not paper_title and not topic:
             return _build_clarification(ignored_intents, risk_flags, "Please specify the paper title you want summarized.")
-        return {
-            "intent": "summarize_paper",
+        if paper_title:
+            return {
+                "intent": "summarize_paper",
             "question": None,
             "topic": None,
             "paper_title": paper_title,
@@ -212,6 +270,8 @@ def build_structured_request(raw_query: str, planner_payload: dict | None = None
             "final_mode": "synthesize",
             "response": None,
         }
+        # "总结" + a broad topic but no specific title → search + overview.
+        risk_flags.append("summary_without_title_routed_to_search")
 
     actionable_filters = any([topic, paper_title, author, category])
     explicit_search_intent = cleaned_payload["intent"] == "search_papers" or _looks_like_search_request(query)
@@ -502,8 +562,8 @@ def _choose_topic(
     raw_query: str,
     risk_flags: list[str],
 ) -> str | None:
-    normalized_planner = _clean_optional_text(planner_topic)
-    normalized_heuristic = _clean_optional_text(heuristic_topic)
+    normalized_planner = _clean_search_topic(planner_topic)
+    normalized_heuristic = _clean_search_topic(heuristic_topic)
 
     if not normalized_planner:
         return normalized_heuristic
@@ -563,6 +623,26 @@ def _clean_search_topic(text: str | None) -> str | None:
     cleaned = re.sub(r"\b(?:the context of|context of)\b", " ", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"^\s*(?:a|an|the)\s+", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"\s+", " ", cleaned).strip(" ,.;:?!")
+    # Colloquial Chinese search-verb prefixes: keep the topic a bare noun
+    # phrase ("搜下人工智能" -> "人工智能") without touching real terms that
+    # begin with these verbs (搜索引擎, 查找表, ...).
+    cleaned = re.sub(
+        r"^(?:请|麻烦)?(?:搜一下|搜下|找一下|找下|查一下|查下|看一下|看下|看看|搜索一下|查找一下|检索一下|了解(?:一下)?|寻找|想找|想要找)\s*",
+        "",
+        cleaned,
+    )
+    cleaned = re.sub(r"^(?:帮我|给我)(?:搜|找|查|看)\s*", "", cleaned)
+    # Leftover "下" from a half-stripped verb like "搜下" ("下人工智能").
+    # Keep it when it starts a real compound word (下游, 下载, 下限, ...).
+    cleaned = re.sub(r"^下(?=[^下载游界标采方限一次周午])", "", cleaned)
+    # Trailing fillers: "强化学习的论文" -> "强化学习".
+    cleaned = re.sub(r"(?:的)?(?:论文|文献|文章|工作|研究)$", "", cleaned)
+    cleaned = re.sub(r"(?:领域|方向|相关|有关|方面|主题)$", "", cleaned)
+    # Recency fillers: "人工智能的最新进展" -> "人工智能".
+    for _ in range(2):
+        cleaned = re.sub(r"(?:最新|最近|近期|最前沿|进展|趋势|动态)$", "", cleaned)
+    cleaned = re.sub(r"的$", "", cleaned)
+    cleaned = cleaned.strip(" ,.;:，。！？")
     if cleaned.lower() in {"paper", "papers", "research", "studies", "study", "resources", "tools"}:
         return None
     return cleaned or None
@@ -719,6 +799,26 @@ def _extract_citation_count(text: str) -> int | None:
     return None
 
 
+_BROAD_TOPIC_MARKERS = (
+    "关于", "论文", "文献", "文章", "最新", "最近", "近期", "近几年", "近年来",
+    "有哪些", "哪些", "几篇", "相关", "领域", "方向",
+    "papers about", "papers on", "papers in", "articles about", "recent", "latest",
+)
+
+
+def _looks_like_broad_topic_phrase(candidate: str) -> bool:
+    """True when a "summarize X" remainder is a broad topic query, not a paper title."""
+    cleaned = str(candidate or "").strip()
+    if not cleaned:
+        return True
+    lowered = cleaned.lower()
+    if any(marker in lowered for marker in _BROAD_TOPIC_MARKERS):
+        return True
+    if cleaned.startswith("在") or cleaned.startswith("近"):
+        return True
+    return False
+
+
 def _extract_paper_title(text: str) -> str | None:
     quoted = re.search(r"[\"'“”‘’《](.+?)[\"'“”‘’》]", text)
     if quoted:
@@ -731,7 +831,7 @@ def _extract_paper_title(text: str) -> str | None:
     )
     if summary_style:
         candidate = summary_style.group(1).strip()
-        if candidate and candidate not in {"一下", "这篇", "论文"}:
+        if candidate and candidate not in {"一下", "这篇", "论文"} and not _looks_like_broad_topic_phrase(candidate):
             return candidate.strip(" \"'“”‘’《》")
 
     english_summary_style = re.search(
@@ -741,7 +841,7 @@ def _extract_paper_title(text: str) -> str | None:
     )
     if english_summary_style:
         candidate = english_summary_style.group(1).strip()
-        if candidate:
+        if candidate and not _looks_like_broad_topic_phrase(candidate):
             return candidate.strip(" \"'“”‘’《》")
 
     exact_title = re.search(
@@ -764,14 +864,14 @@ def _extract_topic(text: str) -> str | None:
         return structured.group(1).strip()
 
     chinese_domain = re.search(
-        r"(?:在)?(?:找|搜|搜索|查|查找|检索|想找|帮我找|给我找)?\s*(?:[一二两三四五六七八九十\d]+\s*篇?)?\s*([A-Za-z0-9\u4e00-\u9fff\-/ ]{1,60}?)(?:领域|方向)",
+        r"(?:在)?(?:找(?:一下|一找|下)?|搜(?:一下|一搜|索|下)?|搜索(?:一下|下)?|查(?:找|一下|下)?|查找(?:一下|下)?|检索(?:一下|下)?|想找(?:一下|下)?|帮我找(?:一下|下)?|给我找(?:一下|下)?)?\s*(?:[一二两三四五六七八九十\d]+\s*篇?)?\s*([A-Za-z0-9\u4e00-\u9fff\-/ ]{1,60}?)(?:领域|方向)",
         text,
     )
     if chinese_domain:
         return _strip_topic_tail(chinese_domain.group(1))
 
     chinese_search = re.search(
-        r"(?:在)?(?:找|搜|搜索|查|查找|检索|想找|帮我找|给我找)\s*(?:[一二两三四五六七八九十\d]+\s*篇?)?\s*([A-Za-z0-9\u4e00-\u9fff\-/ ]{1,80}?)(?:的)?(?:论文|文献|文章|工作|研究)?(?:并|并且|然后|，|。|$)",
+        r"(?:在)?(?:找(?:一下|一找|下)?|搜(?:一下|一搜|索|下)?|搜索(?:一下|下)?|查(?:找|一下|下)?|查找(?:一下|下)?|检索(?:一下|下)?|想找(?:一下|下)?|帮我找(?:一下|下)?|给我找(?:一下|下)?)\s*(?:[一二两三四五六七八九十\d]+\s*篇?)?\s*([A-Za-z0-9\u4e00-\u9fff\-/ ]{1,80}?)(?:的)?(?:论文|文献|文章|工作|研究)?(?:并|并且|然后|，|。|$)",
         text,
     )
     if chinese_search:
@@ -810,13 +910,16 @@ def _strip_topic_tail(value: str) -> str:
     cleaned = re.sub(r"\bin\s+(19\d{2}|20\d{2})$", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"\b(19\d{2}|20\d{2})$", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"\bcategory\s*[:：]?\s*[A-Za-z.\-]+$", "", cleaned, flags=re.IGNORECASE)
-    cleaned = re.sub(r"^(?:在)?(?:找|搜|搜索|查|查找|检索|想找|帮我找|给我找)\s*", "", cleaned)
+    cleaned = re.sub(r"^(?:在)?(?:找(?:一下|下)?|搜(?:一下|索|下)?|搜索(?:一下|下)?|查(?:找|一下|下)?|查找(?:一下|下)?|检索(?:一下|下)?|想找(?:一下|下)?|帮我找(?:一下|下)?|给我找(?:一下|下)?)\s*", "", cleaned)
     cleaned = re.sub(r"^(?:[一二两三四五六七八九十\d]+\s*篇?)\s*", "", cleaned)
     cleaned = re.sub(r"^(?:几篇|若干篇|一些)\s*", "", cleaned)
     cleaned = re.sub(r"(?:并|并且|并进行|然后).*$", "", cleaned)
     cleaned = re.sub(r"(?:优劣势对比|优缺点对比|对比分析|对比|比较).*$", "", cleaned)
     cleaned = re.sub(r"(?:论文|文献|文章|工作|研究)$", "", cleaned)
-    cleaned = re.sub(r"(?:领域|方向)$", "", cleaned)
+    cleaned = re.sub(r"(?:领域|方向|相关|有关|方面|主题)$", "", cleaned)
+    for _ in range(2):
+        cleaned = re.sub(r"(?:最新|最近|近期|最前沿|进展|趋势|动态)$", "", cleaned)
+    cleaned = re.sub(r"的$", "", cleaned)
     cleaned = cleaned.strip(" ,.;:，。！？")
     return cleaned
 

@@ -169,13 +169,40 @@ def _merge_small_chunks(chunks: list[str]) -> list[str]:
     return merged
 
 
+def _fixed_window_chunk_sentences(sentences: list[str]) -> list[str]:
+    chunks: list[str] = []
+    current_chunk: list[str] = []
+    for sentence in sentences:
+        current_text = " ".join(current_chunk)
+        should_split = (
+            len(current_chunk) >= MAX_SENTENCES_PER_CHUNK
+            or (current_chunk and len(current_text) + 1 + len(sentence) > MAX_CHUNK_CHARS)
+        )
+        if should_split:
+            chunks.append(current_text)
+            current_chunk = []
+        current_chunk.append(sentence)
+    if current_chunk:
+        chunks.append(" ".join(current_chunk))
+    return _merge_small_chunks(chunks)
+
+
 def _semantic_chunk_sentences(sentences: list[str], embeddings: Any) -> list[str]:
     if not sentences:
         return []
     if len(sentences) == 1:
         return sentences
 
-    sentence_vectors = _embed_texts_in_batches(embeddings, sentences)
+    try:
+        sentence_vectors = _embed_texts_in_batches(embeddings, sentences)
+        if len(sentence_vectors) != len(sentences):
+            raise ValueError(
+                f"embedding result count mismatch: expected {len(sentences)}, got {len(sentence_vectors)}"
+            )
+    except Exception as exc:
+        print(f"[search] WARNING semantic chunk fallback: {exc}", flush=True)
+        return _fixed_window_chunk_sentences(sentences)
+
     adjacent_scores = [
         _cosine_similarity(sentence_vectors[index - 1], sentence_vectors[index])
         for index in range(1, len(sentence_vectors))
@@ -242,7 +269,12 @@ def _chunk_metadata(candidate: dict[str, Any], safe_title: str, path: str, chunk
 
 
 def build_fulltext_documents(candidate: dict[str, Any], path: str, safe_title: str) -> tuple[list[Document], list[dict[str, Any]]]:
-    _, embeddings = get_vector_db()
+    try:
+        _, embeddings = get_vector_db()
+    except Exception as exc:
+        print(f"[search] WARNING chunk embedding unavailable: {exc}", flush=True)
+        embeddings = None
+
     full_text = _extract_pdf_text(path)
     if len(full_text) < MIN_FULLTEXT_LENGTH:
         return [], []
@@ -251,7 +283,7 @@ def build_fulltext_documents(candidate: dict[str, Any], path: str, safe_title: s
     if not sentences:
         return [], []
 
-    chunks = _semantic_chunk_sentences(sentences, embeddings)
+    chunks = _semantic_chunk_sentences(sentences, embeddings) if embeddings else _fixed_window_chunk_sentences(sentences)
     documents: list[Document] = []
     records: list[dict[str, Any]] = []
 
@@ -385,17 +417,21 @@ def _bm25_score(query_tokens: list[str], document_tokens: list[str], document_fr
 
 
 def _dense_retrieve(question: str) -> list[dict[str, Any]]:
-    db, _ = get_vector_db()
     records_by_id = {record["chunk_id"]: record for record in load_sparse_records()}
 
     try:
-        raw_results = db.similarity_search_with_score(
-            question,
-            k=DENSE_RETRIEVAL_K,
-            filter={"record_type": "fulltext_chunk"},
-        )
-    except TypeError:
-        raw_results = db.similarity_search_with_score(question, k=DENSE_RETRIEVAL_K)
+        db, _ = get_vector_db()
+        try:
+            raw_results = db.similarity_search_with_score(
+                question,
+                k=DENSE_RETRIEVAL_K,
+                filter={"record_type": "fulltext_chunk"},
+            )
+        except TypeError:
+            raw_results = db.similarity_search_with_score(question, k=DENSE_RETRIEVAL_K)
+    except Exception as exc:
+        print(f"[search] WARNING dense retrieval fallback: {exc}", flush=True)
+        return []
 
     dense_results: list[dict[str, Any]] = []
     for rank, (doc, distance) in enumerate(raw_results, start=1):
@@ -495,16 +531,21 @@ def hybrid_retrieve(question: str, limit: int = FINAL_RETRIEVAL_K) -> list[dict[
     if not candidates:
         return []
 
-    _, embeddings = get_vector_db()
     rerank_texts = [
         f"title: {candidate['metadata'].get('paper_title', '')}\nchunk: {candidate['page_content']}"
         for candidate in candidates
     ]
     try:
+        _, embeddings = get_vector_db()
         query_vector = embeddings.embed_query(question)
         candidate_vectors = _embed_texts_in_batches(embeddings, rerank_texts)
+        if len(candidate_vectors) != len(rerank_texts):
+            raise ValueError(
+                f"embedding result count mismatch: expected {len(rerank_texts)}, got {len(candidate_vectors)}"
+            )
         semantic_scores = [_cosine_similarity(query_vector, vector) for vector in candidate_vectors]
-    except Exception:
+    except Exception as exc:
+        print(f"[search] WARNING hybrid rerank fallback: {exc}", flush=True)
         semantic_scores = [_token_overlap_score(question, text) for text in rerank_texts]
 
     dense_norm = _normalize_score_map(candidates, "dense_score")

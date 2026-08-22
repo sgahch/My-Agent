@@ -6,6 +6,12 @@ import requests
 import streamlit as st
 from dotenv import load_dotenv
 
+# Bypass the system HTTP proxy for localhost. The local proxy (e.g. 127.0.0.1:7890)
+# can relay the request to the backend but stalls on the streamed SSE response,
+# causing a Read timed out on the Streamlit side. Direct localhost is fast.
+os.environ.setdefault("NO_PROXY", "localhost,127.0.0.1,0.0.0.0")
+os.environ.setdefault("no_proxy", "localhost,127.0.0.1,0.0.0.0")
+
 load_dotenv()
 
 API_URL = os.getenv("DEEPRESEARCH_API_URL", "http://localhost:8000/v1/chat")
@@ -391,7 +397,7 @@ if st.session_state.current_user and (user_input := st.chat_input("Describe your
                     STREAM_URL,
                     headers=api_headers(),
                     json={"query": user_input, "thread_id": st.session_state.active_thread_id},
-                    timeout=(5, 300),
+                    timeout=(5, 900),
                     stream=True,
                 ) as response:
                     if response.status_code == 401:
@@ -430,6 +436,8 @@ if st.session_state.current_user and (user_input := st.chat_input("Describe your
                                     answer_placeholder.markdown(captured_answer)
                                 if captured_status == "clarify":
                                     final_label = "Need clarification"
+                                elif captured_status == "chitchat":
+                                    final_label = "Greeting handled"
                                 elif captured_status == "partial":
                                     final_label = "Streaming complete with partial capture"
                                 else:

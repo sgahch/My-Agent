@@ -1,17 +1,35 @@
 import concurrent.futures
 import html
 import json
+import logging
 import math
 import os
 import re
+import threading
+import time
 from copy import deepcopy
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 import arxiv
+
+_log = logging.getLogger(__name__)
 import requests
 from langchain_core.tools import tool
 from langchain_openai import ChatOpenAI
+
+# Bypass the system HTTP proxy for arxiv hosts.
+# Local proxies (e.g. 127.0.0.1:7890) often return 200 to small HEAD probes but stall
+# on full GETs to arxiv.org. Direct connections work in <1s. OpenAI and other calls
+# are unaffected because NO_PROXY is scoped to the arxiv hosts only.
+os.environ.setdefault(
+    "NO_PROXY",
+    "arxiv.org,export.arxiv.org,www.arxiv.org,api.semanticscholar.org",
+)
+os.environ.setdefault(
+    "no_proxy",
+    "arxiv.org,export.arxiv.org,www.arxiv.org,api.semanticscholar.org",
+)
 
 from database import get_vector_db
 from rag_pipeline import (
@@ -26,15 +44,21 @@ from rag_pipeline import (
 from research_harness import CURRENT_YEAR, DEFAULT_MIN_RELEVANCE, MAX_COUNT
 
 SEMANTIC_SCHOLAR_TIMEOUT_SECONDS = 8
-OPENALEX_TIMEOUT_SECONDS = 10
+OPENALEX_TIMEOUT_SECONDS = 8
 CROSSREF_TIMEOUT_SECONDS = 8
-WEB_SEARCH_TIMEOUT_SECONDS = 5
+WEB_SEARCH_TIMEOUT_SECONDS = 3
+ARXIV_QUERY_TIMEOUT_SECONDS = 12  # per-query hard cap; honors arXiv 1 QPS guidance
+ARXIV_DIRECT_PROBE_TIMEOUT_SECONDS = 8  # direct attempt budget before falling back to the proxy
+REWRITER_LLM_TIMEOUT_SECONDS = 10  # query-rewrite LLM call cap; previously unbounded and could eat the source budget
+TRANSLATION_FAILURE_TTL_SECONDS = 120  # how long a failed translation stays cached before retrying the LLM
 MAX_REWRITE_LIMIT = 2
 MIN_CANDIDATE_POOL = 12
 MAX_CANDIDATE_POOL = 30
 MAX_SOURCE_QUERIES = 4
-MAX_ARXIV_QUERIES = 6
+MAX_ARXIV_QUERIES = 4
 MAX_WEB_RESULTS = 6
+MAX_WEB_QUERIES = 2
+DEFAULT_SEARCH_SOURCE_TIMEOUT_SECONDS = 18
 SEARCH_TERM_TOKEN_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+/\-]*")
 SEARCH_TERM_STOPWORDS = {
     "a",
@@ -188,6 +212,40 @@ SCHOLARLY_WEB_DOMAINS = (
     "researchgate.net",
     "adsabs.harvard.edu",
     "scholar.google.com",
+    "mdpi.com",
+    "nature.com",
+    "frontiersin.org",
+    "wiley.com",
+    "onlinelibrary.wiley.com",
+    "science.org",
+    "pnas.org",
+    "acm.org",
+    "journals.plos.org",
+    "biomedcentral.com",
+    "springeropen.com",
+    "jmlr.org",
+    "tandfonline.com",
+    "liebertpub.com",
+    "cell.com",
+    "direct.mit.edu",
+    "academic.oup.com",
+    "cambridge.org",
+    "degruyter.com",
+    "karger.com",
+    # PubMed / PMC / NCBI
+    "ncbi.nlm.nih.gov",
+    "pubmed.ncbi.nlm.nih.gov",
+    "pmc.ncbi.nlm.nih.gov",
+    # Major medical journals
+    "jamanetwork.com",
+    "jaad.org",
+    "jaci-inpractice.org",
+    "ejcancer.com",
+    "dermatologytimes.com",
+    "cureus.com",
+    "mdpi.org",
+    "banglajol.info",
+    "apcz.umk.pl",
 )
 AGENT_FOCUS_PATTERN = re.compile(r"\bagent(?:s|ic)?\b|智能体|agent方面|research agent", re.IGNORECASE)
 AGENT_AI_CONTEXT_PATTERN = re.compile(
@@ -219,10 +277,113 @@ ANALYSIS_LOOKUP_PATTERN = re.compile(
     r"\b(survey|review|analysis|analyze|study|studies|detection|detect|identify|identification)\b",
     re.IGNORECASE,
 )
+NON_ARTICLE_TITLE_PATTERN = re.compile(
+    r"\b(section|chapter|fundamentals|fellowships?|textbook|handbook|manual|proceedings)\b",
+    re.IGNORECASE,
+)
+MEDICAL_DERMATOLOGY_TERMS: dict[str, list[str]] = {
+    "皮肤科": ["dermatology", "clinical dermatology", "skin diseases", "cutaneous disease"],
+    "皮肤病": ["skin diseases", "dermatology", "cutaneous disease"],
+    "皮肤疾病": ["skin diseases", "dermatology", "cutaneous disease"],
+    "皮肤相关": ["dermatology", "skin diseases", "cutaneous disease"],
+    "银屑病": ["psoriasis", "dermatology"],
+    "牛皮癣": ["psoriasis", "dermatology"],
+    "湿疹": ["eczema", "atopic dermatitis", "dermatology"],
+    "特应性皮炎": ["atopic dermatitis", "eczema", "dermatology"],
+    "痤疮": ["acne", "dermatology"],
+    "荨麻疹": ["urticaria", "dermatology"],
+    "白癜风": ["vitiligo", "dermatology"],
+    "黑色素瘤": ["melanoma", "dermatology"],
+    "皮炎": ["dermatitis", "dermatology"],
+    "dermatology": ["dermatology", "clinical dermatology", "skin diseases"],
+    "skin disease": ["skin diseases", "dermatology", "cutaneous disease"],
+    "cutaneous": ["cutaneous disease", "dermatology", "skin diseases"],
+    "诊断": ["diagnosis"],
+    "治疗": ["therapy", "treatment"],
+    "儿童": ["children", "pediatric"],
+    "儿科": ["pediatric"],
+    "人工智能": ["artificial intelligence"],
+    "AI": ["AI"],
+    "ai": ["AI"],
+    "机器学习": ["machine learning"],
+    "深度学习": ["deep learning"],
+}
+CLINICAL_MEDICAL_PATTERN = re.compile(
+    r"皮肤科|皮肤病|皮肤疾病|临床|诊断|治疗|患者|疾病|dermatology|skin diseases?|cutaneous|clinical|patient|therapy|diagnosis",
+    re.IGNORECASE,
+)
+DERMATOLOGY_DOMAIN_PATTERN = re.compile(
+    r"\b(dermatology|dermatologic|dermatological|skin diseases?|cutaneous|psoriasis|eczema|acne|atopic dermatitis|vitiligo|melanoma|urticaria|dermatitis)\b|皮肤科|皮肤病|银屑病|湿疹|痤疮|白癜风|黑色素瘤|皮炎",
+    re.IGNORECASE,
+)
+
+
+def _positive_int_env(name: str, default: int) -> int:
+    try:
+        value = int(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
 
 
 def _contains_non_ascii(value: str | None) -> bool:
     return any(ord(char) > 127 for char in str(value or ""))
+
+
+def _medical_lexicon_variants(value: str | None) -> list[str]:
+    cleaned = _sanitize_query_term(value or "")
+    if not cleaned:
+        return []
+    lowered = cleaned.lower()
+    variants: list[str] = []
+    for term, expansions in MEDICAL_DERMATOLOGY_TERMS.items():
+        if term in cleaned or term.lower() in lowered:
+            variants.extend(expansions)
+    return _dedupe_preserve(variants, limit=16)
+
+
+def _primary_lexicon_translation(value: str | None) -> str:
+    variants = _medical_lexicon_variants(value)
+    return variants[0] if variants else ""
+
+
+def _medical_constraint_query(value: str | None) -> str:
+    variants = _medical_lexicon_variants(value)
+    if not variants:
+        return ""
+
+    preferred: list[str] = []
+    for group in (
+        ["artificial intelligence", "AI", "machine learning", "deep learning"],
+        ["diagnosis"],
+        ["therapy", "treatment"],
+        ["children", "pediatric"],
+        ["dermatology", "skin diseases", "cutaneous disease"],
+        ["psoriasis", "eczema", "atopic dermatitis", "acne", "vitiligo", "melanoma", "urticaria", "dermatitis"],
+    ):
+        preferred.extend([term for term in variants if term in group])
+    preferred.extend(variants)
+    return " ".join(_dedupe_preserve(preferred, limit=14))
+
+
+def _filter_search_text(filters: dict[str, Any]) -> str:
+    values = [
+        filters.get("question"),
+        filters.get("topic"),
+        filters.get("paper_title"),
+        " ".join(str(value) for value in filters.get("query_variants") or []),
+        " ".join(str(value) for value in filters.get("latent_clues") or []),
+    ]
+    return " ".join(str(value or "") for value in values)
+
+
+def _is_clinical_medical_query(filters: dict[str, Any]) -> bool:
+    return bool(CLINICAL_MEDICAL_PATTERN.search(_filter_search_text(filters)))
+
+
+def _is_dermatology_query(filters: dict[str, Any]) -> bool:
+    text = _filter_search_text(filters)
+    return bool(DERMATOLOGY_DOMAIN_PATTERN.search(text)) or bool(_medical_lexicon_variants(text))
 
 
 def _dedupe_preserve(values: list[str], limit: int | None = None) -> list[str]:
@@ -236,7 +397,9 @@ def _dedupe_preserve(values: list[str], limit: int | None = None) -> list[str]:
         if lowered in seen:
             continue
         seen.add(lowered)
-        unique.append(cleaned)
+        # Keep the caller's original value: sanitizing here stripped phrase
+        # quotes from arXiv queries (all:"x y" -> all: x y).
+        unique.append(value)
         if limit and len(unique) >= limit:
             break
     return unique
@@ -263,6 +426,26 @@ def _looks_like_category(value: str | None) -> bool:
 
 def _sanitize_query_term(value: str) -> str:
     return " ".join(str(value).replace('"', " ").replace("\n", " ").split())
+
+
+def _collapse_repeated_words(value: str) -> str:
+    """Collapse duplicated words in LLM-produced query text.
+
+    Handles both consecutive duplicates ('AI AI agents') and a repeated
+    cycle ('artificial intelligence artificial intelligence')."""
+    cleaned = _sanitize_query_term(value)
+    if not cleaned:
+        return ""
+    words = cleaned.split()
+    collapsed: list[str] = []
+    for word in words:
+        if collapsed and word.lower() == collapsed[-1].lower():
+            continue
+        collapsed.append(word)
+    half = len(collapsed) // 2
+    if half and [word.lower() for word in collapsed[:half]] == [word.lower() for word in collapsed[half : 2 * half]]:
+        collapsed = collapsed[:half]
+    return " ".join(collapsed)
 
 
 def _strip_query_wrappers(value: str | None) -> str:
@@ -320,15 +503,76 @@ def _build_compact_query(value: str | None, max_terms: int = 10) -> str:
     cleaned = _strip_query_wrappers(value or "")
     if not cleaned:
         return ""
+    lexicon_terms = _medical_lexicon_variants(cleaned)
     translated = _translate_search_term(cleaned) or cleaned
-    terms = _extract_search_terms(translated, max_terms=max_terms)
-    return " ".join(terms) if terms else translated
+    terms = _dedupe_preserve(lexicon_terms + _extract_search_terms(translated, max_terms=max_terms), limit=max_terms)
+    combined = " ".join(terms)
+    # Lexicon phrases + extracted words interleave into duplicated text
+    # ('artificial intelligence' + [artificial, intelligence]); collapse it.
+    return _collapse_repeated_words(combined) if combined else translated
+
+
+_translation_cache: dict[str, str] = {}
+_translation_failure_cache: dict[str, float] = {}
+_translation_locks: dict[str, threading.Lock] = {}
+_translation_cache_lock = threading.Lock()
+_MAX_TRANSLATION_CACHE_ENTRIES = 512
+
+
+def _translation_key_lock(key: str) -> threading.Lock:
+    with _translation_cache_lock:
+        return _translation_locks.setdefault(key, threading.Lock())
+
+
+def _cached_translation(cleaned: str) -> str | None:
+    """Return the cached translation, or None when a miss; '' counts as a
+    cached failure (only within TRANSLATION_FAILURE_TTL_SECONDS)."""
+    with _translation_cache_lock:
+        cached = _translation_cache.get(cleaned)
+        if cached is not None:
+            return cached
+        failed_at = _translation_failure_cache.get(cleaned)
+        if failed_at is not None and time.time() - failed_at < TRANSLATION_FAILURE_TTL_SECONDS:
+            return ""
+    return None
 
 
 def _translate_search_term(value: str | None) -> str:
+    """Translate a Chinese search phrase into English keywords via the rewriter LLM.
+
+    Results are cached so parallel source workers (openalex / crossref / arxiv)
+    share one translation instead of each paying a serial LLM round-trip.
+    Successful translations are cached indefinitely; failures are cached for
+    TRANSLATION_FAILURE_TTL_SECONDS (single-flight per key) so a flaky LLM
+    cannot make every worker burn the full timeout on the same phrase.
+    """
     cleaned = _sanitize_query_term(value or "")
     if not cleaned:
         return ""
+    cached = _cached_translation(cleaned)
+    if cached is not None:
+        return cached
+
+    lock = _translation_key_lock(cleaned)
+    with lock:
+        cached = _cached_translation(cleaned)  # re-check: another worker may have won
+        if cached is not None:
+            return cached
+        translated = _translate_search_term_uncached(cleaned)
+        with _translation_cache_lock:
+            if translated:
+                if len(_translation_cache) >= _MAX_TRANSLATION_CACHE_ENTRIES:
+                    _translation_cache.clear()
+                _translation_cache[cleaned] = translated
+            else:
+                _translation_failure_cache[cleaned] = time.time()
+        return translated
+
+
+def _translate_search_term_uncached(cleaned: str) -> str:
+    lexicon_translation = _primary_lexicon_translation(cleaned)
+    if lexicon_translation and cleaned in MEDICAL_DERMATOLOGY_TERMS:
+        return lexicon_translation
     if not _contains_non_ascii(cleaned) and not _should_compact_search_term(cleaned):
         return cleaned
 
@@ -352,14 +596,20 @@ def _translate_search_term(value: str | None) -> str:
 
     translated = _sanitize_query_term(payload.get("query") or "")
     if translated and not _contains_non_ascii(translated) and not _looks_like_broken_placeholder(translated):
-        return translated
+        return _collapse_repeated_words(translated)
     return ""
 
 
 def _extract_search_terms(value: str | None, max_terms: int = 6) -> list[str]:
+    source_text = str(value or "")
+    if _contains_non_ascii(source_text):
+        lexicon_terms = " ".join(_medical_lexicon_variants(source_text))
+        if lexicon_terms:
+            source_text = f"{lexicon_terms} {source_text}"
+
     ordered_terms: list[str] = []
     seen: set[str] = set()
-    for token in SEARCH_TERM_TOKEN_PATTERN.findall(str(value or "")):
+    for token in SEARCH_TERM_TOKEN_PATTERN.findall(source_text):
         cleaned = token.strip().strip(".,;:!?()[]{}\"'")
         if not cleaned:
             continue
@@ -433,6 +683,29 @@ def _build_anchor_term_queries(filters: dict[str, Any]) -> list[str]:
     return _dedupe_preserve(queries, limit=3)
 
 
+def _source_query_limit(filters: dict[str, Any], default_limit: int) -> int:
+    if _is_clinical_medical_query(filters) and not any(
+        filters.get(key) for key in ("paper_title", "author", "category")
+    ):
+        return min(default_limit, 2)
+    return default_limit
+
+
+def _should_submit_arxiv(filters: dict[str, Any]) -> tuple[bool, str]:
+    question = str(filters.get("question") or "").lower()
+    if "arxiv" in question or filters.get("category") or filters.get("paper_title") or filters.get("author"):
+        return True, "requested_or_specific"
+    return True, "default"
+
+
+def _should_submit_web(filters: dict[str, Any]) -> tuple[bool, str]:
+    if _is_title_seeking_question(filters.get("question")):
+        return True, "title_seeking"
+    if _question_capability_profile(filters.get("question")) in {"resource_lookup", "benchmark_eval_lookup"}:
+        return True, "capability_lookup"
+    return True, "default"
+
+
 def _build_arxiv_queries(filters: dict[str, Any]) -> list[str]:
     category_clause = _category_query_clause(filters)
     queries: list[str] = []
@@ -440,7 +713,11 @@ def _build_arxiv_queries(filters: dict[str, Any]) -> list[str]:
     translated_title = _translate_search_term(filters.get("paper_title"))
     translated_topic = _translate_search_term(filters.get("topic"))
     compact_topic = _build_compact_query(filters.get("topic"), max_terms=12)
-    compact_question = _build_compact_query(filters.get("question"), max_terms=12)
+    # Skip question compaction when a topic exists: the topic already carries
+    # the keywords, and long Chinese questions translate slowly and unreliably.
+    compact_question = (
+        _build_compact_query(filters.get("question"), max_terms=12) if not filters.get("topic") else ""
+    )
 
     if translated_title:
         queries.append(_combine_query_clauses(f'ti:"{translated_title}"', category_clause))
@@ -474,7 +751,7 @@ def _build_arxiv_queries(filters: dict[str, Any]) -> list[str]:
         fallback = compact_question or translated_topic or "research papers"
         queries.append(_combine_query_clauses(f'all:"{fallback}"', category_clause))
 
-    return _dedupe_preserve(queries, limit=MAX_ARXIV_QUERIES)
+    return _dedupe_preserve(queries, limit=_source_query_limit(filters, MAX_ARXIV_QUERIES))
 
 
 def _build_arxiv_query(filters: dict[str, Any]) -> str:
@@ -483,10 +760,21 @@ def _build_arxiv_query(filters: dict[str, Any]) -> str:
 
 
 def _build_openalex_query(filters: dict[str, Any]) -> str:
+    first_variant = next((variant for variant in filters.get("query_variants") or [] if _sanitize_query_term(variant)), None)
+    if first_variant:
+        return _sanitize_query_term(first_variant)
+
     translated_topic = _translate_search_term(filters.get("topic"))
     translated_title = _translate_search_term(filters.get("paper_title"))
     translated_author = _translate_search_term(filters.get("author"))
-    translated_fallback = _translate_search_term(filters.get("question"))
+    # The question is only a fallback keyword source; translating long Chinese
+    # questions is slow and flaky, so skip it when a specific field already
+    # provided English keywords.
+    translated_fallback = (
+        _translate_search_term(filters.get("question"))
+        if not any((translated_title, translated_topic, translated_author))
+        else ""
+    )
 
     terms: list[str] = []
     for value in (translated_title, translated_topic, translated_author, translated_fallback):
@@ -505,33 +793,44 @@ def _build_openalex_queries(filters: dict[str, Any]) -> list[str]:
     if _is_title_seeking_question(filters.get("question")):
         queries.append(_build_compact_query(filters.get("question"), max_terms=12))
     for value in filters.get("query_variants") or []:
-        queries.append(_build_compact_query(value, max_terms=12))
-    return _dedupe_preserve(queries, limit=MAX_SOURCE_QUERIES)
+        queries.append(_sanitize_query_term(value))
+    return _dedupe_preserve(queries, limit=_source_query_limit(filters, MAX_SOURCE_QUERIES))
 
 
 def _build_crossref_queries(filters: dict[str, Any]) -> list[str]:
     queries: list[str] = []
-    for value in (
+    expanded_variants = set(filters.get("query_variants") or [])
+    values: list[str | None] = [
         filters.get("paper_title"),
         *(filters.get("query_variants") or []),
         filters.get("topic"),
-        filters.get("question"),
-    ):
-        queries.append(_build_compact_query(value, max_terms=12))
-    return _dedupe_preserve(queries, limit=MAX_SOURCE_QUERIES)
+    ]
+    # Skip the question when a topic exists: same slow/flaky translation issue.
+    if not filters.get("topic"):
+        values.append(filters.get("question"))
+    for value in values:
+        if value in expanded_variants:
+            queries.append(_sanitize_query_term(value))
+        else:
+            queries.append(_build_compact_query(value, max_terms=12))
+    return _dedupe_preserve(queries, limit=_source_query_limit(filters, MAX_SOURCE_QUERIES))
 
 
 def _build_web_queries(filters: dict[str, Any]) -> list[str]:
+    # Skip non-ASCII question/topic: DuckDuckGo HTML is unreliable for them and
+    # Chinese titles get filtered downstream. English query variants carry the
+    # useful web queries, so they take priority over the raw question/topic —
+    # the raw forms burn the MAX_WEB_QUERIES budget on low-yield results.
     queries: list[str] = []
-    question = _sanitize_query_term(filters.get("question") or "")
-    topic = _sanitize_query_term(filters.get("topic") or "")
-    if question:
-        queries.append(question)
-    if topic:
-        queries.append(topic)
     for value in filters.get("query_variants") or []:
         queries.append(_sanitize_query_term(value))
-    return _dedupe_preserve(queries, limit=MAX_SOURCE_QUERIES)
+    question = _sanitize_query_term(filters.get("question") or "")
+    topic = _sanitize_query_term(filters.get("topic") or "")
+    if question and not _contains_non_ascii(question):
+        queries.append(question)
+    if topic and not _contains_non_ascii(topic):
+        queries.append(topic)
+    return _dedupe_preserve(queries, limit=MAX_WEB_QUERIES)
 
 
 def _question_capability_profile(question: str | None) -> str:
@@ -608,12 +907,12 @@ def _llm_bootstrap_query_expansion(filters: dict[str, Any]) -> tuple[list[str], 
         payload = {}
 
     clue_phrases = [
-        _sanitize_query_term(value)
+        _collapse_repeated_words(_sanitize_query_term(value))
         for value in payload.get("clue_phrases", [])
         if isinstance(value, str) and value.strip()
     ]
     query_variants = [
-        _sanitize_query_term(value)
+        _collapse_repeated_words(_sanitize_query_term(value))
         for value in payload.get("query_variants", [])
         if isinstance(value, str) and value.strip()
     ]
@@ -626,8 +925,26 @@ def _bootstrap_search_filters(filters: dict[str, Any]) -> dict[str, Any]:
     for value in (filters.get("paper_title"), filters.get("topic"), filters.get("question")):
         latent_clues.extend(_extract_focus_phrases(value, max_phrases=3))
 
+    combined_text = " ".join(
+        str(value or "") for value in (filters.get("question"), filters.get("topic"), filters.get("paper_title"))
+    )
+    medical_variants = _medical_lexicon_variants(combined_text)
+
     query_variants: list[str] = []
-    for value in (filters.get("paper_title"), filters.get("topic"), filters.get("question")):
+    constraint_query = _medical_constraint_query(combined_text)
+    if constraint_query:
+        query_variants.append(constraint_query)
+    # Compact the topic alone when one exists: compacting question+topic
+    # together produces duplicated rewrites and pays an extra LLM round-trip
+    # that often fails on long Chinese phrases.
+    combined_compact = _build_compact_query(filters.get("topic") or combined_text, max_terms=12)
+    if combined_compact:
+        query_variants.append(combined_compact)
+    query_variants.extend(medical_variants)
+    per_field_values = [filters.get("paper_title"), filters.get("topic")]
+    if not filters.get("topic"):
+        per_field_values.append(filters.get("question"))
+    for value in per_field_values:
         compact = _build_compact_query(value, max_terms=12)
         if compact:
             query_variants.append(compact)
@@ -638,9 +955,6 @@ def _bootstrap_search_filters(filters: dict[str, Any]) -> dict[str, Any]:
         if clue_terms and anchor_terms:
             query_variants.append(" ".join(_dedupe_preserve(clue_terms + anchor_terms[:5], limit=10)))
 
-    combined_text = " ".join(
-        str(value or "") for value in (filters.get("question"), filters.get("topic"), filters.get("paper_title"))
-    )
     if AGENT_FOCUS_PATTERN.search(combined_text):
         query_variants.extend(
             [
@@ -651,7 +965,10 @@ def _bootstrap_search_filters(filters: dict[str, Any]) -> dict[str, Any]:
             ]
         )
 
-    llm_clues, llm_variants = _llm_bootstrap_query_expansion(filters)
+    if _is_clinical_medical_query({**filters, "query_variants": query_variants}):
+        llm_clues, llm_variants = [], []
+    else:
+        llm_clues, llm_variants = _llm_bootstrap_query_expansion(filters)
 
     bootstrapped["latent_clues"] = _dedupe_preserve(
         list(filters.get("latent_clues") or []) + latent_clues + llm_clues,
@@ -810,9 +1127,71 @@ def _openalex_result_to_candidate(result: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _search_openalex_candidates(filters: dict[str, Any], pool_size: int) -> tuple[str, list[dict[str, Any]]]:
+def _source_error(total_queries: int, failed_queries: int) -> str:
+    """Classify HTTP outcomes so callers can tell 'network failed' from 'genuinely no results'."""
+    if not total_queries or failed_queries == 0:
+        return ""
+    if failed_queries >= total_queries:
+        return "http_failed"
+    return f"partial_http_failed({failed_queries}/{total_queries})"
+
+
+_RATE_LIMIT_RETRY_DELAY_SECONDS = 2.5
+_RATE_LIMIT_MAX_RETRIES = 2
+
+
+def _source_http_sessions() -> list[Any]:
+    """Direct-first session list for bibliographic APIs.
+
+    The proxy's shared exit IP can have its anonymous daily quota exhausted
+    (OpenAlex 429) while the home IP is fine, so connect directly first and
+    fall back to the proxy session on failure.
+    """
+    sessions: list[Any] = []
+    direct = requests.Session()
+    direct.trust_env = False
+    sessions.append(direct)
+    proxy_url = os.getenv("HTTPS_PROXY") or os.getenv("https_proxy") or os.getenv("HTTP_PROXY") or os.getenv("http_proxy")
+    if proxy_url:
+        proxied = requests.Session()
+        proxied.proxies = {"http": proxy_url, "https": proxy_url}
+        sessions.append(proxied)
+    return sessions
+
+
+def _get_json_with_rate_limit_retry(
+    sessions: list[Any],
+    url: str,
+    *,
+    params: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: float,
+) -> dict[str, Any] | None:
+    """GET + parse JSON with a short retry on 429/503 (rate limiting).
+
+    Tries each session in order (direct first, then proxy). OpenAlex and
+    Crossref throttle bursts; a single 429 otherwise drops the whole source
+    for this search. Returns None when all attempts fail.
+    """
+    for session in sessions:
+        for attempt in range(_RATE_LIMIT_MAX_RETRIES + 1):
+            try:
+                response = session.get(url, params=params, headers=headers, timeout=timeout)
+                if response.status_code in (429, 503) and attempt < _RATE_LIMIT_MAX_RETRIES:
+                    time.sleep(_RATE_LIMIT_RETRY_DELAY_SECONDS)
+                    continue
+                response.raise_for_status()
+                return response.json()
+            except (requests.RequestException, ValueError):
+                break  # this session is unusable; try the next one
+    return None
+
+
+def _search_openalex_candidates(filters: dict[str, Any], pool_size: int) -> tuple[str, list[dict[str, Any]], str]:
     queries = _build_openalex_queries(filters)
+    sessions = _source_http_sessions()
     candidates: list[dict[str, Any]] = []
+    failed_queries = 0
     for query in queries:
         params = {
             "search": query,
@@ -834,15 +1213,14 @@ def _search_openalex_candidates(filters: dict[str, Any], pool_size: int) -> tupl
                 ]
             ),
         }
-        try:
-            response = requests.get(
-                "https://api.openalex.org/works",
-                params=params,
-                timeout=OPENALEX_TIMEOUT_SECONDS,
-            )
-            response.raise_for_status()
-            payload = response.json()
-        except requests.RequestException:
+        payload = _get_json_with_rate_limit_retry(
+            sessions,
+            "https://api.openalex.org/works",
+            params=params,
+            timeout=OPENALEX_TIMEOUT_SECONDS,
+        )
+        if payload is None:
+            failed_queries += 1
             continue
 
         for index, item in enumerate(payload.get("results", []) or [], start=1):
@@ -850,7 +1228,7 @@ def _search_openalex_candidates(filters: dict[str, Any], pool_size: int) -> tupl
             if candidate["title"]:
                 candidate["source_rank"] = index
                 candidates.append(candidate)
-    return " || ".join(queries), _merge_candidate_sources(candidates)
+    return " || ".join(queries), _merge_candidate_sources(candidates), _source_error(len(queries), failed_queries)
 
 
 def _crossref_result_to_candidate(result: dict[str, Any]) -> dict[str, Any]:
@@ -879,6 +1257,7 @@ def _crossref_result_to_candidate(result: dict[str, Any]) -> dict[str, Any]:
     paper_url = str(result.get("URL") or "").strip() or (f"https://doi.org/{doi}" if doi else "")
     return {
         "source": "crossref",
+        "source_type": str(result.get("type") or "").strip(),
         "result": None,
         "title": title,
         "summary": str(result.get("abstract") or "").strip(),
@@ -905,35 +1284,37 @@ def _crossref_result_to_candidate(result: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _search_crossref_candidates(filters: dict[str, Any], pool_size: int) -> tuple[str, list[dict[str, Any]]]:
+def _search_crossref_candidates(filters: dict[str, Any], pool_size: int) -> tuple[str, list[dict[str, Any]], str]:
     queries = _build_crossref_queries(filters)
-    session = requests.Session()
+    sessions = _source_http_sessions()
     candidates: list[dict[str, Any]] = []
     headers = {"User-Agent": f"agent-eval/1.0 (mailto:{OPENALEX_MAILTO})"}
+    failed_queries = 0
     for query in queries:
         params = {
             "query.bibliographic": query,
             "rows": min(max(pool_size, 8), 12),
             "mailto": OPENALEX_MAILTO,
+            "filter": "type:journal-article",
         }
-        try:
-            response = session.get(
-                "https://api.crossref.org/works",
-                params=params,
-                headers=headers,
-                timeout=CROSSREF_TIMEOUT_SECONDS,
-            )
-            response.raise_for_status()
-            payload = response.json().get("message", {})
-        except requests.RequestException:
+        payload = _get_json_with_rate_limit_retry(
+            sessions,
+            "https://api.crossref.org/works",
+            params=params,
+            headers=headers,
+            timeout=CROSSREF_TIMEOUT_SECONDS,
+        )
+        if payload is None:
+            failed_queries += 1
             continue
+        payload = payload.get("message", {})
 
         for index, item in enumerate(payload.get("items", []) or [], start=1):
             candidate = _crossref_result_to_candidate(item)
             if candidate["title"]:
                 candidate["source_rank"] = index
                 candidates.append(candidate)
-    return " || ".join(queries), _merge_candidate_sources(candidates)
+    return " || ".join(queries), _merge_candidate_sources(candidates), _source_error(len(queries), failed_queries)
 
 
 def _strip_html_tags(value: str) -> str:
@@ -965,6 +1346,16 @@ def _looks_scholarly_url(url: str) -> bool:
     if path.endswith(".pdf"):
         return True
     return any(domain in netloc for domain in SCHOLARLY_WEB_DOMAINS)
+
+
+_WEB_TITLE_CJK_PATTERN = re.compile(r"[一-鿿]")
+
+
+def _plausible_web_title(title: str) -> bool:
+    """English titles need >= 3 words; Chinese titles have no spaces, so any
+    CJK title counts."""
+    words = str(title or "").split()
+    return len(words) >= 3 or bool(_WEB_TITLE_CJK_PATTERN.search(str(title or "")))
 
 
 def _web_result_to_candidate(title: str, href: str) -> dict[str, Any]:
@@ -999,36 +1390,80 @@ def _web_result_to_candidate(title: str, href: str) -> dict[str, Any]:
     }
 
 
-def _search_web_candidates(filters: dict[str, Any], pool_size: int) -> tuple[str, list[dict[str, Any]]]:
+def _get_text_with_rate_limit_retry(
+    sessions: list[Any],
+    url: str,
+    *,
+    params: dict[str, Any] | None = None,
+    data: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: float,
+    retry_statuses: tuple[int, ...] = (429, 503),
+) -> str | None:
+    """GET/POST + return response text with a short retry on rate limits.
+
+    Mirrors _get_json_with_rate_limit_retry for HTML endpoints. Tries each
+    session in order; returns None on total failure. DuckDuckGo returns 202
+    with a challenge page for flagged IPs, so callers can add it to
+    retry_statuses (it clears within seconds for POST requests).
+    """
+    for session in sessions:
+        for attempt in range(_RATE_LIMIT_MAX_RETRIES + 1):
+            try:
+                if data is not None:
+                    response = session.post(url, data=data, headers=headers, timeout=timeout)
+                else:
+                    response = session.get(url, params=params, headers=headers, timeout=timeout)
+                if response.status_code in retry_statuses and attempt < _RATE_LIMIT_MAX_RETRIES:
+                    time.sleep(_RATE_LIMIT_RETRY_DELAY_SECONDS)
+                    continue
+                response.raise_for_status()
+                return response.text
+            except requests.RequestException:
+                break  # this session is unusable; try the next one
+    return None
+
+
+def _search_web_candidates(filters: dict[str, Any], pool_size: int) -> tuple[str, list[dict[str, Any]], str]:
     if not (_is_title_seeking_question(filters.get("question")) or filters.get("query_variants")):
-        return "", []
+        return "", [], ""
+
+    api_key = os.getenv("SERPAPI_API_KEY")
+    if not api_key:
+        _log.warning("SERPAPI_API_KEY not set, skipping web search")
+        return "", [], "serpapi_key_missing"
 
     queries = _build_web_queries(filters)
-    headers = {"User-Agent": "Mozilla/5.0"}
     candidates: list[dict[str, Any]] = []
+    failed_queries = 0
     for query in queries:
         try:
-            response = requests.get(
-                "https://html.duckduckgo.com/html/",
-                params={"q": query},
-                headers=headers,
-                timeout=WEB_SEARCH_TIMEOUT_SECONDS,
-            )
-            response.raise_for_status()
-        except requests.RequestException:
-            continue
-
-        matches = list(DDG_RESULT_ANCHOR_PATTERN.finditer(response.text))
-        for index, match in enumerate(matches[: min(MAX_WEB_RESULTS, max(pool_size, 6))], start=1):
-            candidate = _web_result_to_candidate(match.group("title"), match.group("href"))
-            if (
-                candidate["title"]
-                and len(candidate["title"].split()) >= 3
-                and _looks_scholarly_url(candidate["paper_url"])
-            ):
-                candidate["source_rank"] = index
-                candidates.append(candidate)
-    return " || ".join(queries), _merge_candidate_sources(candidates)
+            from serpapi import GoogleSearch
+            params = {
+                "api_key": api_key,
+                "engine": "google",
+                "q": query,
+                "num": min(MAX_WEB_RESULTS, max(pool_size, 6)),
+            }
+            search = GoogleSearch(params)
+            results = search.get_dict()
+            organic = results.get("organic_results", [])
+            for index, result in enumerate(organic[: min(MAX_WEB_RESULTS, max(pool_size, 6))], start=1):
+                candidate = _web_result_to_candidate(
+                    result.get("title", ""),
+                    result.get("link", ""),
+                )
+                if (
+                    candidate["title"]
+                    and _plausible_web_title(candidate["title"])
+                    and _looks_scholarly_url(candidate["paper_url"])
+                ):
+                    candidate["source_rank"] = index
+                    candidates.append(candidate)
+        except Exception as e:
+            _log.warning(f"SerpApi search failed for query '{query}': {e}")
+            failed_queries += 1
+    return " || ".join(queries), _merge_candidate_sources(candidates), _source_error(len(queries), failed_queries)
 
 
 def _merge_candidate_sources(*candidate_lists: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1075,39 +1510,217 @@ def _result_to_candidate(result: arxiv.Result) -> dict[str, Any]:
     }
 
 
-def _search_candidates(filters: dict[str, Any], pool_size: int) -> tuple[str, list[dict[str, Any]]]:
-    openalex_query, openalex_candidates = _search_openalex_candidates(filters, pool_size)
-    crossref_query, crossref_candidates = _search_crossref_candidates(filters, pool_size)
-    web_query, web_candidates = _search_web_candidates(filters, pool_size)
-    arxiv_candidates: list[dict[str, Any]] = []
-    arxiv_query = ""
-    should_query_arxiv = (
-        len(openalex_candidates) < max(6, pool_size // 2)
-        or bool(filters.get("paper_title"))
-        or bool(filters.get("category"))
-        or bool(filters.get("author"))
-        or _is_title_seeking_question(filters.get("question"))
-    )
-    if should_query_arxiv:
-        arxiv_queries = _build_arxiv_queries(filters)
-        arxiv_query = " || ".join(arxiv_queries)
-        client = arxiv.Client(page_size=min(pool_size, 100), delay_seconds=2.0, num_retries=3)
-        per_query_results = min(max(6, math.ceil(pool_size / max(len(arxiv_queries), 1)) + 4), pool_size)
-        arxiv_candidates = []
-        for query_index, candidate_query in enumerate(arxiv_queries, start=1):
-            search = arxiv.Search(
-                query=candidate_query,
-                max_results=per_query_results,
-                sort_by=arxiv.SortCriterion.Relevance,
+def _arxiv_connection_mode() -> str:
+    return os.getenv("ARXIV_CONNECTION_MODE", "auto").strip().lower()
+
+
+def _arxiv_proxy_url() -> str | None:
+    return os.getenv("HTTPS_PROXY") or os.getenv("https_proxy") or os.getenv("HTTP_PROXY") or os.getenv("http_proxy")
+
+
+def _search_arxiv_candidates(filters: dict[str, Any], pool_size: int) -> tuple[str, list[dict[str, Any]], str]:
+    """Search arXiv. Honors 1 QPS rate limit and per-query timeout.
+
+    Connection strategy is controlled by ARXIV_CONNECTION_MODE:
+      - "direct": always connect directly (bypasses the system proxy)
+      - "proxy":  always route through the system proxy
+      - "auto" (default): try direct first with a short probe budget, then
+        fall back to the proxy on failure. Direct connections stall from
+        networks that require a proxy; local proxies can stall on arXiv GETs.
+    """
+    arxiv_queries = _build_arxiv_queries(filters)
+    arxiv_query = " || ".join(arxiv_queries)
+    connection_mode = _arxiv_connection_mode()
+
+    def _make_client(proxies: dict[str, str] | None) -> arxiv.Client | None:
+        # arxiv 4.x creates its own requests.Session internally and accepts no
+        # session argument, so configure the private session attribute after
+        # construction. Returns None when that attribute is unavailable.
+        client = arxiv.Client(
+            page_size=min(pool_size, 100),
+            delay_seconds=4.0,
+            num_retries=2,
+        )
+        if not hasattr(client, "_session"):
+            return None
+        if proxies is not None:
+            # Explicit proxies bypass the module-level NO_PROXY exclusions.
+            client._session.proxies = proxies
+            client._session.trust_env = False
+        else:
+            # Ignore the system HTTP_PROXY env vars. Some local proxies (e.g.
+            # 127.0.0.1:7890) return 200 to HEAD probes but stall on large GETs.
+            client._session.trust_env = False
+        return client
+
+    direct_client: arxiv.Client | None = None
+    proxy_client: arxiv.Client | None = None
+    if connection_mode != "proxy":
+        direct_client = _make_client(proxies=None)
+    if connection_mode != "direct":
+        proxy_url = _arxiv_proxy_url()
+        if proxy_url:
+            proxy_client = _make_client(proxies={"http": proxy_url, "https": proxy_url})
+
+    per_query_results = min(max(6, math.ceil(pool_size / max(len(arxiv_queries), 1)) + 4), pool_size)
+
+    # arXiv's 1 QPS limit is server-side, so we still need to space out requests
+    # by ~1.2s — but we can do it across multiple worker threads instead of
+    # blocking the whole loop on each one. Each thread waits for its scheduled
+    # release time, then fires the HTTP request. Wall-clock time drops from
+    # sum(query_times) to (N-1)*1.2s + max(query_times).
+    arxiv_start = time.time()
+    arxiv_release_interval = 1.2
+
+    def _collect_results(client: arxiv.Client, search: arxiv.Search, budget_seconds: float) -> tuple[list[arxiv.Result], bool]:
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        future = executor.submit(list, client.results(search))
+        try:
+            return future.result(timeout=budget_seconds), False
+        except concurrent.futures.TimeoutError:
+            future.cancel()
+            return [], True
+        except Exception:
+            return [], True
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
+
+    def _fetch_one_query(query_index: int, candidate_query: str) -> tuple[list[dict[str, Any]], bool]:
+        # Wait until this thread's release slot — keeps us under 1 QPS.
+        slot = arxiv_start + (query_index - 1) * arxiv_release_interval
+        delay = slot - time.time()
+        if delay > 0:
+            time.sleep(delay)
+        search = arxiv.Search(
+            query=candidate_query,
+            max_results=per_query_results,
+            sort_by=arxiv.SortCriterion.Relevance,
+        )
+        results: list[arxiv.Result] = []
+        failed = True
+        if direct_client is not None:
+            results, failed = _collect_results(direct_client, search, ARXIV_DIRECT_PROBE_TIMEOUT_SECONDS)
+        if failed and proxy_client is not None:
+            remaining_budget = max(ARXIV_QUERY_TIMEOUT_SECONDS - ARXIV_DIRECT_PROBE_TIMEOUT_SECONDS, 4)
+            results, failed = _collect_results(proxy_client, search, remaining_budget)
+        candidates: list[dict[str, Any]] = []
+        for rank_index, result in enumerate(results, start=1):
+            candidate = _result_to_candidate(result)
+            candidate["source_rank"] = min(
+                candidate.get("source_rank", 999), rank_index + (query_index - 1) * 2
             )
+            candidates.append(candidate)
+        return candidates, failed
+
+    arxiv_candidates: list[dict[str, Any]] = []
+    failed_queries = 0
+    if arxiv_queries:
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(len(arxiv_queries), 3), thread_name_prefix="arxiv-q"
+        ) as pool:
+            futures = {
+                pool.submit(_fetch_one_query, idx, q): idx
+                for idx, q in enumerate(arxiv_queries, start=1)
+            }
+            for future in concurrent.futures.as_completed(futures, timeout=None):
+                try:
+                    query_candidates, query_failed = future.result()
+                    arxiv_candidates.extend(query_candidates)
+                    if query_failed:
+                        failed_queries += 1
+                except Exception:
+                    # The worker already swallowed individual query errors;
+                    # this catches structural failures only.
+                    failed_queries += 1
+                    continue
+    return arxiv_query, arxiv_candidates, _source_error(len(arxiv_queries), failed_queries)
+
+
+def _search_candidates(filters: dict[str, Any], pool_size: int) -> tuple[str, list[dict[str, Any]]]:
+    """Run selected paper sources in parallel and merge partial results."""
+    source_timeout = _positive_int_env("SEARCH_SOURCE_TIMEOUT_SECONDS", DEFAULT_SEARCH_SOURCE_TIMEOUT_SECONDS)
+    source_status: dict[str, str] = {}
+    timed_out_sources: set[str] = set()
+    status_lock = threading.Lock()
+
+    def _run_safely(name: str, fn, *args) -> tuple[str, list[dict[str, Any]], str]:
+        started = time.time()
+        try:
+            result = fn(*args)
+            elapsed = time.time() - started
+            _, candidates, _ = result
+            with status_lock:
+                finished_late = name in timed_out_sources
+            if finished_late:
+                print(
+                    f"[search] {name:<10s} finished late in {elapsed:6.2f}s  (ignored; {len(candidates)} candidates)",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"[search] {name:<10s} done in {elapsed:6.2f}s  ({len(candidates)} candidates)",
+                    flush=True,
+                )
+            return result
+        except Exception as exc:  # noqa: BLE001
+            elapsed = time.time() - started
+            print(
+                f"[search] {name:<10s} raised after {elapsed:6.2f}s: {exc}",
+                flush=True,
+            )
+            return ("", [], "")
+
+    source_specs: dict[str, tuple[Any, tuple[Any, ...]]] = {
+        "openalex": (_search_openalex_candidates, (filters, pool_size)),
+        "crossref": (_search_crossref_candidates, (filters, pool_size)),
+    }
+    submit_web, web_reason = _should_submit_web(filters)
+    submit_arxiv, arxiv_reason = _should_submit_arxiv(filters)
+    if submit_web:
+        source_specs["Google"] = (_search_web_candidates, (filters, pool_size))
+    else:
+        source_status["Google"] = f"skipped({web_reason})"
+    if submit_arxiv:
+        source_specs["arxiv"] = (_search_arxiv_candidates, (filters, pool_size))
+    else:
+        source_status["arxiv"] = f"skipped({arxiv_reason})"
+
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=len(source_specs), thread_name_prefix="search-src")
+    futures = {
+        pool.submit(_run_safely, name, fn, *args): name
+        for name, (fn, args) in source_specs.items()
+    }
+    results: dict[str, tuple[str, list[dict[str, Any]], str]] = {}
+    try:
+        done, pending = concurrent.futures.wait(futures, timeout=source_timeout)
+        for future in done:
+            name = futures[future]
             try:
-                results = list(client.results(search))
-            except Exception:
-                continue
-            for rank_index, result in enumerate(results, start=1):
-                candidate = _result_to_candidate(result)
-                candidate["source_rank"] = min(candidate.get("source_rank", 999), rank_index + (query_index - 1) * 2)
-                arxiv_candidates.append(candidate)
+                result = future.result()
+                results[name] = result
+                _, result_candidates, source_error = result
+                source_status[name] = (
+                    source_error if source_error else f"ok({len(result_candidates)})"
+                )
+            except Exception as exc:  # noqa: BLE001
+                _log.warning("[search] %s crashed: %s", name, exc)
+                results[name] = ("", [], "")
+                source_status[name] = "crashed"
+        for future in pending:
+            name = futures[future]
+            _log.warning("[search] %s timed out after %ss, dropping", name, source_timeout)
+            with status_lock:
+                timed_out_sources.add(name)
+            future.cancel()
+            results[name] = ("", [], "")
+            source_status[name] = f"timeout({source_timeout}s)"
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    openalex_query, openalex_candidates, _ = results.get("openalex", ("", [], ""))
+    crossref_query, crossref_candidates, _ = results.get("crossref", ("", [], ""))
+    web_query, web_candidates, _ = results.get("web", ("", [], ""))
+    arxiv_query, arxiv_candidates, _ = results.get("arxiv", ("", [], ""))
 
     merged_candidates = _merge_candidate_sources(
         openalex_candidates,
@@ -1115,8 +1728,12 @@ def _search_candidates(filters: dict[str, Any], pool_size: int) -> tuple[str, li
         web_candidates,
         arxiv_candidates,
     )
+    source_summary = ", ".join(
+        f"{name}:{source_status.get(name, 'not_run')}"
+        for name in ("openalex", "crossref", "web", "arxiv")
+    )
     return (
-        f"openalex={openalex_query} || crossref={crossref_query} || web={web_query} || arxiv={arxiv_query}",
+        f"sources={source_summary} || openalex={openalex_query} || crossref={crossref_query} || web={web_query} || arxiv={arxiv_query or source_status.get('arxiv', '')}",
         merged_candidates[: max(pool_size * 3, pool_size)],
     )
 
@@ -1263,28 +1880,63 @@ def _source_rank_score(source_rank: int | None) -> float:
     return max(0.0, 1.0 - min(source_rank - 1, 9) / 9.0)
 
 
+def _build_scoring_query(question: str, filters: dict[str, Any]) -> str:
+    combined = " ".join(
+        str(value or "") for value in (question, filters.get("topic"), filters.get("paper_title"))
+    )
+    medical_variants = _medical_lexicon_variants(combined)
+    if medical_variants:
+        compact_terms = _extract_search_terms(combined, max_terms=10)
+        return " ".join(_dedupe_preserve(medical_variants + compact_terms, limit=12))
+    return question or filters.get("topic") or filters.get("paper_title") or "research papers"
+
+
+def _dermatology_domain_score(filters: dict[str, Any], candidate_text: str, categories: list[str]) -> float:
+    if not _is_dermatology_query(filters):
+        return 0.0
+    combined = f"{candidate_text}\n{' '.join(str(category or '') for category in categories)}"
+    positive = _pattern_presence_score(DERMATOLOGY_DOMAIN_PATTERN, combined)
+    if positive <= 0:
+        return 0.0
+    return min(1.0, positive)
+
+
 def _score_candidates(question: str, filters: dict[str, Any], candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
     if not candidates:
         return []
 
-    scoring_query = question or filters.get("topic") or filters.get("paper_title") or "research papers"
-    _, embeddings = get_vector_db()
+    scoring_query = _build_scoring_query(question, filters)
     candidate_texts = [_candidate_text(candidate) for candidate in candidates]
 
     try:
+        _, embeddings = get_vector_db()
         query_vector = embeddings.embed_query(scoring_query)
         candidate_vectors = embeddings.embed_documents(candidate_texts)
+        if len(candidate_vectors) != len(candidate_texts):
+            raise ValueError(
+                f"embedding result count mismatch: expected {len(candidate_texts)}, got {len(candidate_vectors)}"
+            )
         semantic_scores = [_cosine_similarity(query_vector, vector) for vector in candidate_vectors]
-    except Exception:
+    except Exception as exc:
+        print(f"[search] WARNING semantic rerank fallback: {exc}", flush=True)
         semantic_scores = [_token_overlap_score(scoring_query, text) for text in candidate_texts]
 
     min_citations = int(filters.get("citation_count") or 0)
-    salient_terms = _salient_query_terms(question, filters, limit=10)
+    salient_terms = _dedupe_preserve(
+        _extract_search_terms(scoring_query, max_terms=10) + _salient_query_terms(question, filters, limit=10),
+        limit=10,
+    )
     focus_phrases = _extract_focus_phrases(filters.get("topic") or question, max_phrases=6)
     latent_clues = _dedupe_preserve([str(value) for value in filters.get("latent_clues") or []], limit=4)
     title_seeking = _is_title_seeking_question(question)
     prefers_foundational = _prefers_foundational_work(question)
     capability_profile = _question_capability_profile(question)
+    # "最新/最近/latest" queries: shift weight from semantic fit to recency.
+    question_hint = str(question or "")
+    wants_recent = any(
+        hint in question_hint or hint in question_hint.lower()
+        for hint in ("最新", "最近", "latest", "recent", "newest")
+    )
 
     for candidate, candidate_text, semantic_score in zip(candidates, candidate_texts, semantic_scores):
         time_score, year_match = _time_score(filters.get("year"), candidate["year"])
@@ -1314,6 +1966,7 @@ def _score_candidates(question: str, filters: dict[str, Any], candidates: list[d
             candidate["categories"],
             candidate.get("year"),
         )
+        dermatology_domain_score = _dermatology_domain_score(filters, candidate_text, candidate["categories"])
         capability_bonus = 0.0
         if capability_profile == "resource_lookup":
             capability_bonus = resource_signal * 0.08 + benchmark_signal * 0.03
@@ -1334,22 +1987,33 @@ def _score_candidates(question: str, filters: dict[str, Any], candidates: list[d
                 + time_score * 0.04
                 + citation_score * 0.04
                 + source_rank_score * 0.04
+                + dermatology_domain_score * 0.08
                 + capability_bonus
                 + agent_domain_bonus
             )
         else:
+            time_weight = 0.30 if wants_recent else 0.12
+            semantic_weight = 0.44 - (time_weight - 0.12)
             score = (
-                semantic_score * 0.44
+                semantic_score * semantic_weight
                 + coverage_score * 0.18
                 + title_overlap_score * 0.10
                 + focus_phrase_score * 0.06
                 + latent_clue_score * 0.08
-                + time_score * 0.12
+                + time_score * time_weight
                 + citation_score * 0.04
                 + source_rank_score * 0.02
+                + dermatology_domain_score * 0.12
                 + capability_bonus
                 + agent_domain_bonus
             )
+        if _is_dermatology_query(filters) and dermatology_domain_score <= 0 and coverage_score <= 0:
+            score -= 0.05
+        source_type = str(candidate.get("source_type") or "").lower()
+        if source_type and source_type not in {"journal-article", "posted-content", "proceedings-article"}:
+            score -= 0.08
+        if NON_ARTICLE_TITLE_PATTERN.search(candidate["title"]):
+            score -= 0.06
         if filters.get("paper_title"):
             score += 0.22 if title_match else -0.20
         if filters.get("author"):
@@ -1366,6 +2030,7 @@ def _score_candidates(question: str, filters: dict[str, Any], candidates: list[d
         candidate["benchmark_signal"] = round(benchmark_signal, 4)
         candidate["analysis_signal"] = round(analysis_signal, 4)
         candidate["agent_domain_bonus"] = round(agent_domain_bonus, 4)
+        candidate["dermatology_domain_score"] = round(dermatology_domain_score, 4)
         candidate["capability_bonus"] = round(capability_bonus, 4)
         candidate["time_score"] = round(time_score, 4)
         candidate["citation_score"] = round(citation_score, 4)
@@ -1403,6 +2068,12 @@ def _should_rewrite(ranked_candidates: list[dict[str, Any]], filters: dict[str, 
     top_candidate = ranked_candidates[0]
     if filters.get("paper_title") and top_candidate["title_match"]:
         return False
+    if _is_dermatology_query(filters):
+        top_coverage = float(top_candidate.get("coverage_score") or 0.0)
+        top_title_overlap = float(top_candidate.get("title_overlap_score") or 0.0)
+        top_domain = float(top_candidate.get("dermatology_domain_score") or 0.0)
+        if top_coverage >= 0.25 or top_title_overlap >= 0.20 or top_domain >= 0.50:
+            return False
     if _is_title_seeking_question(filters.get("question")):
         top_overall = float(top_candidate.get("overall_score") or 0.0)
         top_coverage = float(top_candidate.get("coverage_score") or 0.0)
@@ -1436,13 +2107,30 @@ def _should_rewrite(ranked_candidates: list[dict[str, Any]], filters: dict[str, 
     return top_candidate["semantic_score"] < min_relevance_score
 
 
+def _make_llm_client(model: str, api_key: str, base_url: str) -> ChatOpenAI:
+    """Build a ChatOpenAI client with a bounded timeout so a stalled endpoint
+    cannot block the source workers past the search budget."""
+    try:
+        return ChatOpenAI(
+            model=model,
+            temperature=0,
+            openai_api_key=api_key,
+            base_url=base_url,
+            timeout=REWRITER_LLM_TIMEOUT_SECONDS,
+            max_retries=1,
+        )
+    except TypeError:
+        # Older langchain-openai versions do not accept timeout/max_retries.
+        return ChatOpenAI(model=model, temperature=0, openai_api_key=api_key, base_url=base_url)
+
+
 def _make_rewriter() -> ChatOpenAI | None:
     api_key = os.getenv("OPENAI_API_KEY")
     base_url = os.getenv("OPENAI_API_BASE")
     if not api_key or not base_url:
         return None
     model = os.getenv("OPENAI_REWRITE_MODEL") or os.getenv("OPENAI_MODEL") or "Qwen/Qwen2.5-7B-Instruct"
-    return ChatOpenAI(model=model, temperature=0, openai_api_key=api_key, base_url=base_url)
+    return _make_llm_client(model=model, api_key=api_key, base_url=base_url)
 
 
 def _make_retrieval_reasoner() -> ChatOpenAI | None:
@@ -1450,8 +2138,8 @@ def _make_retrieval_reasoner() -> ChatOpenAI | None:
     base_url = os.getenv("OPENAI_API_BASE")
     if not api_key or not base_url:
         return None
-    model = os.getenv("OPENAI_RETRIEVAL_MODEL") or "Qwen/Qwen2.5-72B-Instruct"
-    return ChatOpenAI(model=model, temperature=0, openai_api_key=api_key, base_url=base_url)
+    model = os.getenv("OPENAI_RETRIEVAL_MODEL") or os.getenv("OPENAI_MODEL") or "Qwen/Qwen2.5-72B-Instruct"
+    return _make_llm_client(model=model, api_key=api_key, base_url=base_url)
 
 
 def _parse_json_object(raw_text: str) -> dict[str, Any]:
@@ -1793,19 +2481,53 @@ def _format_candidate(candidate: dict[str, Any], rank: int) -> str:
     categories = ", ".join(candidate["categories"][:3]) or "n/a"
     citations = candidate["citation_count"] if candidate["citation_count"] is not None else "n/a"
     summary_hint = _sanitize_query_term(candidate.get("summary") or "")
-    if len(summary_hint) > 260:
-        summary_hint = summary_hint[:260].rstrip() + " ..."
+    if len(summary_hint) > 800:
+        summary_hint = summary_hint[:800].rstrip() + " ..."
+    # Keep "rank. Title | source=.. | year=.. | score=.." intact: both the
+    # backend follow-up parser (agent.py) and the frontend citation-card parser
+    # depend on that exact shape. Lead with the abstract so the synthesizer has
+    # paper content to ground on, instead of a wall of internal ranking scores.
     line = (
         f"{rank}. {candidate['title']} | source={candidate.get('source', 'unknown')} | year={candidate['year'] or 'n/a'} | "
-        f"score={candidate['overall_score']:.3f} | semantic={candidate['semantic_score']:.3f} | "
-        f"coverage={candidate.get('coverage_score', 0.0):.3f} | title_overlap={candidate.get('title_overlap_score', 0.0):.3f} | "
-        f"focus_phrase={candidate.get('focus_phrase_score', 0.0):.3f} | "
-        f"latent_clue={candidate.get('latent_clue_score', 0.0):.3f} | "
-        f"citations={citations} | authors={authors} | categories={categories}"
+        f"score={candidate['overall_score']:.3f}"
     )
     if summary_hint:
-        line += f"\nsummary_hint: {summary_hint}"
+        line += f" | abstract: {summary_hint}"
+    line += f" | citations={citations} | authors={authors} | categories={categories}"
     return line
+
+
+_SOURCE_STATUS_PATTERN = re.compile(r"sources=([^|]+)")
+
+
+def _source_failure_summary(attempt_logs: list[str]) -> tuple[str, str]:
+    """Classify per-source outcomes across attempts.
+
+    Returns (all_failed, degraded): all_failed is the comma-joined list of
+    hard-failed sources (timeout / http_failed / crashed) when NO source
+    succeeded; degraded is the same list when at least one source succeeded —
+    so callers can warn that results come from a reduced source set.
+    """
+    failed: set[str] = set()
+    ok_sources: set[str] = set()
+    for log in attempt_logs:
+        match = _SOURCE_STATUS_PATTERN.search(log)
+        if not match:
+            continue
+        for part in match.group(1).split(","):
+            name, _, status = part.strip().partition(":")
+            if not name:
+                continue
+            if status.startswith("ok") and not status.startswith("ok(0)"):
+                ok_sources.add(name)
+            elif status.startswith("timeout") or status == "http_failed" or status == "crashed":
+                # partial_http_failed(x/y) means some queries succeeded, so the
+                # source is still contributing and is not 'degraded'.
+                failed.add(name)
+    failed_names = ",".join(sorted(failed))
+    if not ok_sources:
+        return failed_names, ""
+    return "", failed_names
 
 
 @tool
@@ -1846,6 +2568,11 @@ def arxiv_research_tool(
         "latent_clues": [],
     }
     base_filters = _bootstrap_search_filters(base_filters)
+    if _is_clinical_medical_query(base_filters) and not any(
+        base_filters.get(key) for key in ("paper_title", "author", "category")
+    ):
+        bounded_rewrite_limit = min(bounded_rewrite_limit, 0)
+        base_filters["rewrite_limit"] = bounded_rewrite_limit
 
     if not any([base_filters["topic"], base_filters["paper_title"], base_filters["author"], base_filters["category"]]):
         return "No actionable search filters were provided."
@@ -1897,9 +2624,23 @@ def arxiv_research_tool(
         bounded_count,
     )
     if not selected:
+        all_failed, _ = _source_failure_summary(attempt_logs)
+        if all_failed:
+            return (
+                "Paper search failed: retrieval sources were unreachable.\n"
+                f"unreachable_sources={all_failed}\n"
+                + "\n".join(attempt_logs)
+            )
         return "No papers were found after structured retrieval and reranking.\n" + "\n".join(attempt_logs)
 
-    db, _ = get_vector_db()
+    db = None
+    fulltext_indexing_skipped: str | None = None
+    try:
+        db, _ = get_vector_db()
+    except Exception as exc:
+        fulltext_indexing_skipped = "vector database unavailable"
+        print(f"[search] WARNING fulltext indexing skipped: {exc}", flush=True)
+
     already_indexed: list[str] = []
     to_download: list[dict[str, Any]] = []
     no_pdf_available: list[str] = []
@@ -1909,7 +2650,7 @@ def arxiv_research_tool(
             already_indexed.append(candidate["title"])
         elif not candidate.get("pdf_url"):
             no_pdf_available.append(candidate["title"])
-        else:
+        elif db is not None:
             to_download.append(candidate)
 
     downloaded_payloads: list[dict[str, Any]] = []
@@ -1953,22 +2694,32 @@ def arxiv_research_tool(
             continue
 
         try:
+            if db is None:
+                raise RuntimeError("vector database unavailable")
             db.add_documents(docs_to_add, ids=ids_to_add)
             append_sparse_records(records_to_add)
-        except Exception:
+        except Exception as exc:
+            print(f"[search] WARNING fulltext ingestion failed for {payload['candidate']['title']}: {exc}", flush=True)
             failed_ingestion.append(payload["candidate"]["title"])
             continue
 
         indexed_titles.append(payload["candidate"]["title"])
         total_chunks += len(docs_to_add)
 
+    _, degraded_sources = _source_failure_summary(attempt_logs)
     lines = [
         "Structured retrieval summary:",
         f"sort_mode={base_filters['sort_mode']}",
-        *attempt_logs,
-        "ranked_results:",
-        *[_format_candidate(candidate, index) for index, candidate in enumerate(selected, start=1)],
     ]
+    if degraded_sources:
+        lines.append(f"degraded_sources={degraded_sources} (results may be incomplete)")
+    lines.extend(
+        [
+            *attempt_logs,
+            "ranked_results:",
+            *[_format_candidate(candidate, index) for index, candidate in enumerate(selected, start=1)],
+        ]
+    )
     if indexed_titles:
         lines.append(f"indexed_fulltext_papers={', '.join(indexed_titles)}")
         lines.append(f"indexed_fulltext_chunks={total_chunks}")
@@ -1976,6 +2727,8 @@ def arxiv_research_tool(
         lines.append(f"already_indexed={', '.join(already_indexed)}")
     if failed_ingestion:
         lines.append(f"failed_fulltext_ingestion={', '.join(failed_ingestion)}")
+    if fulltext_indexing_skipped:
+        lines.append(f"fulltext_indexing_skipped={fulltext_indexing_skipped}")
     if no_pdf_available:
         lines.append(f"no_open_access_pdf={', '.join(no_pdf_available)}")
     return "\n".join(lines)

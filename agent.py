@@ -1,9 +1,11 @@
 import atexit
 import contextlib
 import json
+import logging
 import operator
 import os
 import re
+import threading
 import time
 from typing import Annotated, Any, List
 from uuid import uuid4
@@ -46,14 +48,15 @@ FORMATTED_RESULT_PATTERN = re.compile(
     r"^\d+\.\s+(?P<title>.*?)\s+\((?P<year>[^,]+),\s+source:\s+(?P<source>[^,]+),\s+score:\s+(?P<score>[0-9.]+)\)",
     re.MULTILINE,
 )
-RANKED_RESULT_WITH_PIPE_PATTERN = re.compile(
-    r"^\d+\.\s+(?P<title>.*?)\s+\|\s+source=(?P<source>[^|]+)\s+\|\s+year=(?P<year>[^|]+)\s+\|\s+score=(?P<score>[0-9.]+)",
-    re.MULTILINE,
-)
-
 
 def _sanitize_answer_text(text: str) -> str:
     cleaned = str(text or "").replace("\r\n", "\n")
+    # Reasoning models leak "<think>...</think>" chains into the visible
+    # answer. Drop well-formed blocks, unclosed openers, and dangling closers
+    # (everything before an unpaired closer is leaked reasoning).
+    cleaned = re.sub(r"<think>.*?(?:</think>|$)", "", cleaned, flags=re.DOTALL)
+    if "</think>" in cleaned:
+        cleaned = cleaned.split("</think>", 1)[1]
     cleaned = re.sub(r"([!?])\1{5,}", r"\1\1\1", cleaned)
     cleaned = re.sub(r"(\.{4,})", "...", cleaned)
     cleaned = re.sub(r"[ \t]+\n", "\n", cleaned)
@@ -83,106 +86,6 @@ def _parse_search_results(tool_facts: str) -> list[dict[str, str]]:
             }
         )
     return results
-
-
-def _parse_ranked_candidates(tool_facts: str) -> list[dict[str, str]]:
-    candidates: list[dict[str, str]] = []
-    current: dict[str, str] | None = None
-    for raw_line in str(tool_facts or "").splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-
-        match = RANKED_RESULT_WITH_PIPE_PATTERN.match(line)
-        if match:
-            current = {
-                "title": match.group("title").strip(),
-                "source": match.group("source").strip(),
-                "year": match.group("year").strip(),
-                "score": match.group("score").strip(),
-                "summary_hint": "",
-            }
-            candidates.append(current)
-            continue
-
-        if current is not None and line.lower().startswith("summary_hint:"):
-            current["summary_hint"] = line.split(":", 1)[1].strip()
-
-    return candidates
-
-
-def _is_title_seeking_request(question: str) -> bool:
-    lowered = str(question or "").lower()
-    patterns = (
-        "which paper",
-        "what paper",
-        "where can i find",
-        "could you recommend",
-        "can you recommend",
-        "what are some studies",
-        "what are some papers",
-        "first proved",
-    )
-    return any(pattern in lowered for pattern in patterns)
-
-
-def _build_grounded_search_answer(normalized_request: dict[str, Any], tool_facts: str) -> str:
-    results = _parse_search_results(tool_facts)
-    if not results:
-        return ""
-
-    question = str(normalized_request.get("question") or "").strip()
-    lines: list[str] = []
-    if _is_title_seeking_request(question):
-        lines.append("Top grounded matches I found:")
-    else:
-        lines.append("Top results I found:")
-
-    for index, item in enumerate(results[:3], start=1):
-        year_text = item["year"] if item["year"] != "n/a" else "year unknown"
-        lines.append(
-            f"{index}. {item['title']} ({year_text}, source: {item['source']}, score: {item['score']})"
-        )
-
-    lines.append(
-        "I am only using retrieved evidence here, so I cannot claim an exact match unless the retrieved titles make it explicit."
-    )
-    return "\n".join(lines)
-
-
-def _build_grounded_search_summary_answer(
-    normalized_request: dict[str, Any],
-    tool_facts: str,
-    user_input: str,
-) -> str:
-    candidates = _parse_ranked_candidates(tool_facts)
-    if not candidates:
-        return ""
-
-    requested_count = int(normalized_request.get("count") or 2)
-    top_candidates = candidates[: max(1, min(requested_count, len(candidates), 3))]
-    prefers_chinese = bool(re.search(r"[\u4e00-\u9fff]", str(user_input or "")))
-
-    if prefers_chinese:
-        lines = ["根据当前检索结果，我先总结最相关的几篇论文："]
-        for index, item in enumerate(top_candidates, start=1):
-            year_text = item["year"] if item["year"] != "n/a" else "年份未知"
-            summary_hint = item.get("summary_hint") or "工具返回了论文标题，但摘要信息不足，因此这里只能确认它是高相关检索结果。"
-            lines.append(f"{index}. {item['title']}（{year_text}，来源：{item['source']}，分数：{item['score']}）")
-            lines.append(f"   论文大意：{summary_hint}")
-            lines.append("   相关性：这是当前检索结果里排名靠前的候选，与您的问题直接相关。")
-        lines.append("以上内容仅基于当前检索到的标题和摘要线索整理，没有补充未检索到的论文信息。")
-        return "\n".join(lines)
-
-    lines = ["Here are the top retrieved papers and grounded summaries:"]
-    for index, item in enumerate(top_candidates, start=1):
-        year_text = item["year"] if item["year"] != "n/a" else "year unknown"
-        summary_hint = item.get("summary_hint") or "The tool returned the title, but there was not enough abstract evidence to summarize it further."
-        lines.append(f"{index}. {item['title']} ({year_text}, source: {item['source']}, score: {item['score']})")
-        lines.append(f"   What it is about: {summary_hint}")
-        lines.append("   Why it is relevant: This candidate ranked near the top of the current retrieval results for your request.")
-    lines.append("This answer is grounded only in the retrieved titles and summary hints above.")
-    return "\n".join(lines)
 
 
 def _latest_tool_output(messages: list[Any]) -> str:
@@ -308,11 +211,23 @@ def create_research_agent():
 
     api_key = os.getenv("OPENAI_API_KEY")
     base_url = os.getenv("OPENAI_API_BASE")
+    planner_model = os.getenv("OPENAI_PLANNER_MODEL") or os.getenv("OPENAI_MODEL") or "Qwen/Qwen2.5-72B-Instruct"
     planner_llm = ChatOpenAI(
-        model="Qwen/Qwen2.5-72B-Instruct",
+        model=planner_model,
         temperature=0.1,
         openai_api_key=api_key,
         base_url=base_url,
+        timeout=30,
+        max_retries=1,
+    )
+    synthesizer_model = os.getenv("OPENAI_SYNTHESIZER_MODEL") or os.getenv("OPENAI_MODEL") or "Qwen/Qwen2.5-72B-Instruct"
+    synthesizer_llm = ChatOpenAI(
+        model=synthesizer_model,
+        temperature=0.3,
+        openai_api_key=api_key,
+        base_url=base_url,
+        timeout=60,
+        max_retries=1,
     )
     tools = [arxiv_research_tool, query_research_db, summarize_paper_tool]
 
@@ -449,6 +364,7 @@ def create_research_agent():
             "- If the user asks for recent or latest work, keep year as null unless the user gave an explicit year.\n"
             "- Set category only when the user explicitly states an arXiv category or clearly names a canonical domain like NLP or computer vision.\n"
             "- Preserve distinctive technical phrases in topic, including acronyms, kernel names, metric names, benchmark names, and theorem-like descriptors.\n"
+            "- Strip search verbs and fillers (搜下, 搜一下, 找一下, 帮我找, 关于) and trailing fillers (相关论文, 的论文, 相关文献, 最新, 最近, 进展, 趋势) from topic; topic must be a bare noun phrase. For '搜下人工智能相关论文' set topic=人工智能, not 下人工智能; for '人工智能的最新论文' set topic=人工智能.\n"
             "- Do not collapse a narrow request into a broad field label. For example, keep rare method terms instead of reducing everything to a generic area.\n"
             "- Use query_local_db only when the user explicitly refers to local, indexed, downloaded, or vector-database content.\n"
             "- If the request is mixed, keep the main research intent and place unrelated actions into ignored_intents.\n"
@@ -547,7 +463,7 @@ def create_research_agent():
 
         if isinstance(last_message, ToolMessage):
             tool_name = current_step["tool_name"] if current_step else "tool"
-            snapshot = _truncate_text(getattr(last_message, "content", ""), 1500)
+            snapshot = _truncate_text(getattr(last_message, "content", ""), 8000)
             past_steps = [f"{tool_name}: {snapshot}"]
         elif current_step and current_step["step_type"] == "respond":
             past_steps = [_truncate_text(getattr(last_message, "content", ""), 800)]
@@ -564,35 +480,37 @@ def create_research_agent():
         all_facts = "\n".join(state.get("past_steps", [])[-6:])
         normalized_request = state.get("normalized_request", {})
         raw_tool_output = _latest_tool_output(state.get("messages", []))
-        grounded_search_answer = ""
-        if normalized_request.get("intent") == "search_papers" and not _search_request_needs_summary(
-            normalized_request.get("question") or _get_latest_user_input(state)
-        ):
-            grounded_search_answer = _build_grounded_search_answer(normalized_request, raw_tool_output or all_facts)
-        grounded_search_summary_answer = ""
-        if normalized_request.get("intent") == "search_papers" and _search_request_needs_summary(
-            normalized_request.get("question") or _get_latest_user_input(state)
-        ):
-            grounded_search_summary_answer = _build_grounded_search_summary_answer(
-                normalized_request,
-                raw_tool_output or all_facts,
-                _get_latest_user_input(state),
-            )
-        if grounded_search_answer:
-            return {
-                "messages": [AIMessage(content=grounded_search_answer)],
-                "metrics": {"04_Synthesizer_Final": round(time.time() - start, 2)},
-            }
-        if grounded_search_summary_answer:
-            return {
-                "messages": [AIMessage(content=grounded_search_summary_answer)],
-                "metrics": {"04_Synthesizer_Final": round(time.time() - start, 2)},
-            }
+        # Prefer the full (untruncated) tool output over the observer's truncated
+        # past_steps snapshot, so the synthesizer grounds on paper abstracts
+        # rather than a metadata-only prefix.
+        tool_facts = raw_tool_output or all_facts
         risk_summary = ", ".join(state.get("risk_flags", [])) or "none"
         history_context = _format_recent_dialogue(state.get("messages", []), limit=6)
         memory_context = _format_recalled_memories(state.get("recalled_memories", []))
 
-        response = planner_llm.invoke(
+        latest_user_input = _get_latest_user_input(state)
+        intent = normalized_request.get("intent")
+        if intent == "search_papers" and _search_request_needs_summary(
+            normalized_request.get("question") or latest_user_input
+        ):
+            style_guidance = (
+                "- The user asked to find papers AND write a summary. Write a coherent natural-language summary in the user's language.\n"
+                "- Synthesize ACROSS the papers: shared themes, differing angles, what is new — not a mechanical per-paper list.\n"
+                "- Do NOT use label-style boilerplate such as '论文大意：' '相关性：' or repeat the same sentence for every paper.\n"
+                "- Describe each paper's core idea in your own words, grounded in the summary hints; one or two sentences each is enough.\n"
+                "- Write like a researcher briefing a colleague, not like a database dump.\n"
+            )
+        elif intent == "search_papers":
+            style_guidance = (
+                "- The user asked to find papers. Introduce each paper's core idea in your own words, grounded in its abstract, not just its title.\n"
+                "- Give one or two grounded sentences per paper: what it does and why it fits the request.\n"
+                "- Do not invent methods, results, or metrics that are not in the abstract; if the abstract is missing, say so instead of guessing.\n"
+                "- Avoid mechanical 'score' talk and template phrasing; write naturally in the user's language.\n"
+            )
+        else:
+            style_guidance = ""
+
+        response = synthesizer_llm.invoke(
             [
                 SystemMessage(
                     content=(
@@ -615,18 +533,17 @@ def create_research_agent():
                         "- Use only supported information from tool_facts and explicit conversation context.\n"
                         "- Use recalled_memory_context only for continuity, preferences, or prior confirmed decisions.\n"
                         "- Match the user's language when the latest user input clearly indicates one.\n"
-                        "- If the user asked to find papers and summarize them, briefly summarize the top retrieved papers instead of only listing titles.\n"
-                        "- When summarizing found papers, prefer a compact structure: title, what it is about, and why it is relevant.\n"
                         "- If the tools did not provide enough evidence, say what is known and what remains uncertain.\n"
                         "- Never fabricate citations or missing details.\n"
                         "- Prefer concise, factual writing over generic filler.\n"
-                        "- If helpful, end with one short next-step suggestion.\n\n"
+                        "- If helpful, end with one short next-step suggestion.\n"
+                        f"{style_guidance}\n"
                         f"conversation_context:\n{history_context}\n\n"
                         f"recalled_memory_context:\n{memory_context}\n\n"
                         f"structured_request:\n{json.dumps(normalized_request, ensure_ascii=False)}\n\n"
                         f"risk_flags:\n{risk_summary}\n\n"
-                        f"tool_facts:\n{all_facts}\n\n"
-                        f"latest_user_input:\n{_get_latest_user_input(state)}"
+                        f"tool_facts:\n{tool_facts}\n\n"
+                        f"latest_user_input:\n{latest_user_input}"
                     )
                 ),
             ]
@@ -644,19 +561,38 @@ def create_research_agent():
         if not latest_user_input or not assistant_answer:
             return {"metrics": {"05_Memory_Write": round(time.time() - start, 2)}}
 
+        # Snapshot the state we need so the background thread doesn't share
+        # references with the (already-returned) LangGraph state object.
         user_id = state.get("user_id")
         thread_id = state.get("thread_id") or "default"
-        tool_outputs = _collect_tool_outputs(state)
+        normalized_request = dict(state.get("normalized_request") or {})
+        tool_outputs = list(_collect_tool_outputs(state))
         conversation_excerpt = _collect_conversation_excerpt(state)
-        store_turn_memory(
-            user_id=user_id,
-            thread_id=thread_id,
-            user_input=latest_user_input,
-            assistant_answer=assistant_answer,
-            normalized_request=state.get("normalized_request", {}),
-            tool_outputs=tool_outputs,
-            conversation_excerpt=conversation_excerpt,
-        )
+        user_input_snapshot = latest_user_input
+        answer_snapshot = assistant_answer
+
+        def _write_in_background() -> None:
+            try:
+                store_turn_memory(
+                    user_id=user_id,
+                    thread_id=thread_id,
+                    user_input=user_input_snapshot,
+                    assistant_answer=answer_snapshot,
+                    normalized_request=normalized_request,
+                    tool_outputs=tool_outputs,
+                    conversation_excerpt=conversation_excerpt,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logging.getLogger(__name__).warning(
+                    "[memory_writer] background write failed: %s", exc
+                )
+
+        # Fire-and-forget. The user already saw the final answer; long-term
+        # memory persistence shouldn't add 75s of perceived latency. Daemon=True
+        # so an in-flight write doesn't block process shutdown.
+        threading.Thread(
+            target=_write_in_background, name="memory-writer", daemon=True
+        ).start()
         return {"metrics": {"05_Memory_Write": round(time.time() - start, 2)}}
 
     workflow = StateGraph(AgentState)

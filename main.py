@@ -12,7 +12,7 @@ from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
-from research_harness import build_structured_request
+from research_harness import build_chitchat_request, build_structured_request, looks_like_chitchat
 from storage import (
     count_registered_users,
     create_chat_thread,
@@ -339,6 +339,9 @@ def _preflight_request(
     thread_id: str | None = None,
 ) -> tuple[dict[str, Any], float]:
     started_at = perf_counter()
+    if looks_like_chitchat(query):
+        latency = round(perf_counter() - started_at, 4)
+        return build_chitchat_request(query), latency
     heuristic_request = build_structured_request(query, {})
     if (
         heuristic_request.get("intent") == "clarify"
@@ -472,11 +475,13 @@ def _stream_updates(
 
     try:
         executor = get_agent_executor()
+        last_event_at = perf_counter()
         for chunk in executor.stream(
             _base_agent_input(query, preflight_latency, current_thread_id, current_user_id),
             config=config,
             stream_mode="updates",
         ):
+            last_event_at = perf_counter()
             stream_started = True
             if not isinstance(chunk, dict):
                 continue
@@ -643,20 +648,20 @@ def _invoke_once(req: ResearchRequest, current_user: dict[str, Any]) -> Research
     _persist_user_message(current_user["user_id"], current_thread_id, req.query)
     config = {"configurable": {"thread_id": current_thread_id}}
 
-    if heuristic_request["intent"] == "clarify":
+    if heuristic_request["intent"] in {"clarify", "chitchat"}:
         metrics = {"00_Harness_Preflight": preflight_latency}
         _persist_assistant_message(
             current_user["user_id"],
             current_thread_id,
             heuristic_request["response"],
             metrics,
-            "clarify",
+            heuristic_request["intent"],
         )
         return ResearchResponse(
             thread_id=current_thread_id,
             answer=heuristic_request["response"],
             metrics=metrics,
-            status="clarify",
+            status=heuristic_request["intent"],
         )
 
     result = get_agent_executor().invoke(
@@ -792,24 +797,31 @@ async def chat_with_agent_stream(
     )
     _persist_user_message(current_user["user_id"], current_thread_id, req.query)
 
-    if heuristic_request["intent"] == "clarify":
+    if heuristic_request["intent"] in {"clarify", "chitchat"}:
         metrics = {"00_Harness_Preflight": preflight_latency}
+        intent = heuristic_request["intent"]
         _persist_assistant_message(
             current_user["user_id"],
             current_thread_id,
             heuristic_request["response"],
             metrics,
-            "clarify",
+            intent,
         )
+        if intent == "chitchat":
+            status_label = "Greeting handled"
+            status_detail = "The harness answered the greeting without invoking the agent."
+        else:
+            status_label = "Clarification is required"
+            status_detail = "The harness stopped before agent execution."
         stream = iter(
             [
                 _sse_event(
                     "status",
                     {
                         "stage": "preflight",
-                        "label": "Clarification is required",
+                        "label": status_label,
                         "state": "complete",
-                        "detail": "The harness stopped before agent execution.",
+                        "detail": status_detail,
                     },
                 ),
                 _sse_event(
@@ -818,7 +830,7 @@ async def chat_with_agent_stream(
                         "thread_id": current_thread_id,
                         "answer": heuristic_request["response"],
                         "metrics": metrics,
-                        "status": "clarify",
+                        "status": intent,
                     },
                 ),
             ]
